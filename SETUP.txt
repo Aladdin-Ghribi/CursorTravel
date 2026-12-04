@@ -1,0 +1,61 @@
+CursorTravel - one mouse and keyboard for your PC, laptop and Android phone
+=========================================================================
+
+Nothing to install. Everything needed is in this folder.
+All devices must be on the same Wi-Fi / router.
+
+MAIN PC (the one with the mouse and keyboard)
+ 1. Unzip the folder somewhere you can write to (Desktop is fine). Run CursorTravel.exe.
+ 2. Keep "This PC has the mouse and keyboard".
+ 3. Choose where the laptop and the phone sit: Left, Right, Above, Below or Not used.
+ 4. Note the pairing key. Click "Save and start".
+ 5. If Windows Firewall asks (for CursorTravel or adb), allow access on PRIVATE networks.
+    If "Windows protected your PC" appears, click "More info", then "Run anyway".
+    Your Wi-Fi must be set to "Private network" in Windows settings.
+
+LAPTOP (Windows)
+ 1. Copy CursorTravel.zip to it (a USB stick or your network), unzip, run CursorTravel.exe.
+ 2. Select "This is the laptop", type the same pairing key, click "Save and start".
+ 3. It finds the PC by itself. If it does not, type the PC's address (shown on the PC).
+
+ANDROID PHONE (Android 11 or newer)
+ 1. Settings > About phone > tap "Build number" 7 times.
+ 2. Settings > Developer options > turn on "Wireless debugging".
+    Xiaomi / Redmi / POCO: also turn on "USB debugging (Security settings)".
+ 3. In Wireless debugging tap "Pair device with pairing code".
+ 4. On the PC type the IP:port and the 6-digit code, click "Pair phone". Needed only once.
+ 5. Wait for "Phone: connected". After a phone restart, just turn Wireless debugging on again.
+ Still "not found"? Type the "IP address & Port" shown at the top of the Wireless debugging
+ screen (not the one in the pairing dialog) into IP:port, leave Code empty, click "Connect".
+ If letters come out wrong on the phone, set the physical keyboard layout when Android offers it
+ (Settings > search "physical keyboard").
+
+USING IT
+ - Push the mouse against the chosen edge of the PC screen to move to that device.
+ - Push it back against the opposite edge to return.
+ - Ctrl+Alt+Esc brings the mouse and keyboard back to the PC.
+ - Last resort: Ctrl+Alt+Del, choose Lock, sign in again.
+ - Closing the window keeps it running near the clock. Right-click the icon > Exit to quit.
+
+SETTINGS FILE (cursortravel.ini, created next to the program)
+ phone_speed=1          raise or lower the phone pointer speed
+ phone_return_push=120  raise if you jump back from the phone too early, lower if it is hard to return
+ Restart the program after editing.
+
+START WITH WINDOWS (optional)
+ Press Win+R, type shell:startup, and put a shortcut to CursorTravel.exe there.
+
+LIMITS
+ - Windows admin prompts, the lock screen and Ctrl+Alt+Del cannot be controlled remotely.
+ - To control programs running "as administrator" on the laptop, run CursorTravel as administrator there.
+ - While an administrator window is focused on the main PC, switching does not work unless
+   CursorTravel also runs as administrator.
+ - Android does not report where its pointer is, so returning from the phone is estimated.
+ - Guest Wi-Fi networks often block devices from seeing each other.
+
+SECURITY
+ Traffic between the computers is encrypted and authenticated with the pairing key. Keep it private.
+ Turn Wireless debugging off when you do not use the phone.
+
+Phone support uses adb and scrcpy-server from the scrcpy project (https://github.com/Genymobile/scrcpy),
+Apache License 2.0, see tools\LICENSE.txt.

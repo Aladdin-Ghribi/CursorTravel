@@ -1,0 +1,23 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, test and package
+        shell: powershell
+        run: ./build.ps1
+      - name: Publish download
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME dist/CursorTravel.zip --title "CursorTravel $env:GITHUB_REF_NAME" --notes "Download CursorTravel.zip, unzip it and run CursorTravel.exe. See SETUP.txt inside."

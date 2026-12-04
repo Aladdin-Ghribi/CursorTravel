@@ -1,0 +1,265 @@
+// Offline tests. They never hook, move or type on the real desktop.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+
+namespace CursorTravel
+{
+    class FakeScreen : IScreen
+    {
+        public Point Cursor;
+        public Rectangle Bounds { get { return new Rectangle(0, 0, 1920, 1080); } }
+        public Point Center { get { return new Point(960, 540); } }
+        public void SetCursor(Point p) { Cursor = p; }
+    }
+
+    class FakeTarget : ITarget
+    {
+        public List<string> Log = new List<string>();
+        public bool IsReady = true, WantsBack;
+        public Side Where = Side.Right;
+        public string Name { get { return "fake"; } }
+        public bool Ready { get { return IsReady; } }
+        public Side Side { get { return Where; } }
+        public void Enter(float ratio) { Log.Add("enter"); }
+        public void Leave() { Log.Add("leave"); }
+        public bool Move(int dx, int dy) { Log.Add("move " + dx + " " + dy); return WantsBack; }
+        public void Button(int b, bool down) { Log.Add("button " + b + " " + down); }
+        public void Wheel(int d, bool h) { Log.Add("wheel " + d); }
+        public void Key(KeyInfo k, bool down) { Log.Add("key " + k.Vk + " " + down); }
+    }
+
+    class FakeInjector : IInjector
+    {
+        public List<string> Log = new List<string>();
+        void Add(string s) { lock (Log) Log.Add(s); }
+        public bool Has(string s) { lock (Log) return Log.Contains(s); }
+        public void Enter(Side side, float ratio) { Add("enter " + side + " " + ratio); }
+        public void Leave() { Add("leave"); }
+        public float? Move(int dx, int dy) { Add("move " + dx + " " + dy); return dx < -100 ? (float?)0.25f : null; }
+        public void Button(int b, bool down) { Add("button " + b + " " + down); }
+        public void Wheel(int d, bool h) { Add("wheel " + d + " " + h); }
+        public void Key(KeyInfo k, bool down) { Add("key " + k.Vk + " " + k.Scan + " " + k.Extended + " " + down); }
+    }
+
+    static class Tests
+    {
+        static int failures, count;
+
+        static void Check(bool ok, string name)
+        {
+            count++;
+            if (!ok) failures++;
+            Console.WriteLine((ok ? "  ok    " : "  FAIL  ") + name);
+        }
+
+        static bool WaitFor(Func<bool> f, int ms = 5000)
+        {
+            for (int i = 0; i < ms / 20; i++)
+            {
+                if (f()) return true;
+                Thread.Sleep(20);
+            }
+            return f();
+        }
+
+        static int Main()
+        {
+            EdgeTests();
+            RouterTests();
+            HidTests();
+            ConfigTests();
+            NetworkTests();
+            AdbTests();
+            Console.WriteLine(count - failures + "/" + count + " passed");
+            return failures == 0 ? 0 : 1;
+        }
+
+        static void EdgeTests()
+        {
+            Rectangle b = new Rectangle(0, 0, 1920, 1080);
+            Check(Edges.Hit(new Point(1919, 500), b, Side.Right), "right edge triggers");
+            Check(Edges.Hit(new Point(-3, 500), b, Side.Left), "left edge triggers");
+            Check(!Edges.Hit(new Point(1919, 2), b, Side.Right), "corners do not trigger");
+            Check(!Edges.Hit(new Point(1000, 500), b, Side.Right), "middle does not trigger");
+            Check(Edges.PointAt(b, Side.Right, 0.5f).X == 1914, "return point is inside the edge");
+        }
+
+        static void RouterTests()
+        {
+            FakeScreen s = new FakeScreen();
+            FakeTarget t = new FakeTarget();
+            Router r = new Router(s);
+            r.SetTargets(new ITarget[] { t });
+            KeyInfo a = new KeyInfo(0x41, 0x1E, false), ctrl = new KeyInfo(0xA2, 0x1D, false),
+                alt = new KeyInfo(0xA4, 0x38, false), esc = new KeyInfo(0x1B, 0x01, false), shift = new KeyInfo(0xA0, 0x2A, false);
+
+            Check(!r.MouseMove(new Point(500, 500)) && !r.Key(a, true) && !r.Key(a, false), "local input passes through");
+            r.Button(0, true);
+            Check(!r.MouseMove(new Point(1919, 500)) && r.Active == null, "no switch while dragging");
+            r.Button(0, false);
+            r.Key(shift, true); // held before crossing
+            Check(r.MouseMove(new Point(1919, 500)) && r.Active == t && s.Cursor == s.Center, "crossing switches and centres cursor");
+            Thread.Sleep(80);
+            Check(r.MouseMove(new Point(970, 537)) && t.Log.Contains("move 10 -3"), "movement is forwarded as deltas");
+            Check(r.Key(a, true) && r.Key(a, false) && t.Log.Contains("key 65 True") && t.Log.Contains("key 65 False"), "keys go to the device");
+            Check(!r.Key(shift, false), "a key held before crossing is released locally");
+            Check(r.Button(0, true) && r.Button(0, false) && r.Wheel(120, false), "buttons and wheel go to the device");
+            t.WantsBack = true;
+            r.Button(0, true);
+            r.MouseMove(new Point(950, 540));
+            Check(r.Active == t, "no return while a remote button is held");
+            r.Button(0, false);
+            t.WantsBack = false;
+
+            r.Key(ctrl, true);
+            r.Key(alt, true);
+            Check(r.Key(esc, true) && r.Active == null && t.Log.Contains("leave"), "Ctrl+Alt+Esc comes back");
+            Check(r.Key(esc, false) && r.Key(ctrl, false) && r.Key(alt, false), "their releases do not leak to this PC");
+            Check(s.Cursor.X == 1914, "cursor returns at the same edge");
+            Check(!r.Key(a, true) && !r.Key(a, false), "typing is local again");
+
+            Thread.Sleep(300);
+            r.MouseMove(new Point(1919, 500));
+            t.IsReady = false;
+            Check(!r.Key(a, true) && r.Active == null, "lost device gives control back at once");
+            r.Key(a, false);
+            Thread.Sleep(300);
+            Check(!r.MouseMove(new Point(1919, 500)), "disconnected device is never entered");
+
+            t.IsReady = true;
+            r.MouseMove(new Point(1919, 500));
+            r.ReturnFrom(t, 0.5f);
+            Check(r.Active == null, "device can hand control back");
+
+            Thread.Sleep(300);
+            r.MouseMove(new Point(1919, 500));
+            r.Drop(t);
+            Check(r.Active == null, "a replaced connection gives control back");
+
+            r.Key(a, true);
+            r.Reset();
+            Thread.Sleep(300);
+            r.MouseMove(new Point(1919, 500));
+            t.Log.Clear();
+            r.Key(a, true);
+            Check(t.Log.Contains("key 65 True"), "reset forgets keys whose release was missed");
+            r.Release();
+        }
+
+        static string Hex(byte[] b) { return BitConverter.ToString(b); }
+
+        static void HidTests()
+        {
+            Check(Hex(Hid.MouseReport(1, 5, -4, 0, 0)) == "0D-00-02-00-05-01-05-FC-00-00", "mouse report bytes");
+            Check(Hex(Hid.MouseReport(0, 999, -999, 0, 0)) == "0D-00-02-00-05-00-7F-81-00-00", "mouse deltas are clamped");
+            byte[] c = Hid.Create(Hid.MouseId, "m", new byte[] { 0xAA, 0xBB });
+            Check(Hex(c) == "0C-00-02-00-00-00-00-01-6D-00-02-AA-BB", "create-device bytes");
+            Check(Hid.MouseDescriptor.Length == 67 && Hid.KeyboardDescriptor.Length == 63, "descriptor lengths");
+            Check(Hid.Usage(new KeyInfo(0x41, 0x1E, false)) == 0x04, "A maps to usage 4");
+            Check(Hid.Usage(new KeyInfo(0x26, 0x48, true)) == 0x52 && Hid.Usage(new KeyInfo(0x68, 0x48, false)) == 0x60, "arrow and keypad differ");
+            Check(Hid.Usage(new KeyInfo(0xA2, 0x21D, false)) == 0, "synthetic AltGr Ctrl is skipped");
+            KeyboardState k = new KeyboardState();
+            Check(Hex(k.Apply(0xE1, true)) == "02-00-00-00-00-00-00-00", "shift is a modifier bit");
+            Check(Hex(k.Apply(0x04, true)) == "02-00-04-00-00-00-00-00", "shift + a report");
+            Check(k.Apply(0x04, true) == null, "repeat sends nothing");
+            Check(Hex(k.Clear()) == "00-00-00-00-00-00-00-00", "clear releases all");
+
+            PointerEstimate p = new PointerEstimate(Side.Left, 1080, 100);
+            Check(!p.Move(-300, 0) && !p.Move(250, 0), "moving inside the phone stays there");
+            Check(!p.Move(100, 0) && p.Move(100, 0), "pushing past the PC-side edge returns");
+            p.Reset();
+            p.Move(-5000, 0);
+            Check(!p.Move(1000, 0) && p.Move(200, 0), "far side is clamped to the phone width");
+        }
+
+        static void ConfigTests()
+        {
+            string f = Path.GetTempFileName();
+            Config c = new Config();
+            c.IsMain = false;
+            c.Key = Config.NewKey();
+            c.ComputerSide = Side.Top;
+            c.PhoneSide = Side.Off;
+            c.PhoneSpeed = 1.5;
+            c.Save(f);
+            Config d = Config.Load(f);
+            Check(!d.IsMain && d.Key == c.Key && d.ComputerSide == Side.Top && d.PhoneSide == Side.Off && d.PhoneSpeed == 1.5, "settings round-trip");
+            File.WriteAllText(f, "computer_side=9\nport=abc\nphone_side=bottom");
+            d = Config.Load(f);
+            Check(d.ComputerSide == Side.Right && d.Port == 45781 && d.PhoneSide == Side.Bottom, "bad values keep defaults");
+            File.Delete(f);
+            Check(Config.NormalizeKey(c.Key).Length == 16 && c.Key != Config.NewKey(), "keys are random");
+        }
+
+        static void NetworkTests()
+        {
+            Config host = new Config();
+            host.Key = Config.NewKey();
+            host.Port = 47810;
+            float returned = -1;
+            FakeInjector inj = new FakeInjector();
+            using (ComputerTarget t = new ComputerTarget(host, delegate { }))
+            {
+                t.Returned += delegate(ITarget x, float r) { returned = r; };
+                t.Start();
+
+                Config wrong = new Config();
+                wrong.Key = Config.NewKey();
+                wrong.Port = host.Port;
+                wrong.HostAddress = "127.0.0.1";
+                string status = "";
+                FakeInjector bad = new FakeInjector();
+                using (LaptopClient c = new LaptopClient(wrong, bad, delegate(string s) { status = s; }))
+                {
+                    c.Start();
+                    Check(WaitFor(delegate { return status.Contains("Authentication failed"); }) && !t.Ready, "wrong key is rejected");
+                }
+
+                Config right = new Config();
+                right.Key = host.Key.ToLowerInvariant();
+                right.Port = host.Port;
+                right.HostAddress = "127.0.0.1";
+                using (LaptopClient c = new LaptopClient(right, inj, delegate { }))
+                {
+                    c.Start();
+                    Check(WaitFor(delegate { return t.Ready; }), "right key connects");
+                    t.Enter(0.5f);
+                    t.Move(3, 4);
+                    t.Key(new KeyInfo(65, 30, false), true);
+                    t.Button(1, true);
+                    t.Wheel(-120, false);
+                    Check(WaitFor(delegate { return inj.Has("wheel -120 False"); }), "events arrive");
+                    Check(inj.Has("enter Right 0.5") && inj.Has("move 3 4") && inj.Has("key 65 30 False True") && inj.Has("button 1 True"), "events are intact");
+                    Thread.Sleep(6500);
+                    Check(t.Ready, "idle link stays up with heartbeats");
+                    t.Move(-500, 0);
+                    Check(WaitFor(delegate { return returned == 0.25f; }), "laptop can send control back");
+                }
+                Check(WaitFor(delegate { return !t.Ready; }), "host notices a disconnect");
+                Check(WaitFor(delegate { return inj.Has("leave"); }), "laptop releases keys on disconnect");
+            }
+
+            using (System.Net.Sockets.UdpClient u = Discovery.Serve(47820))
+            {
+                IPAddress found = Discovery.Find(47820, 1500);
+                Check(found != null, "discovery finds the main PC");
+            }
+        }
+
+        static void AdbTests()
+        {
+            Check(Adb.ReadyDevices("List of devices attached\r\n192.168.1.5:4000\tdevice\r\nabc\toffline\r\n").Count == 1, "parses adb devices");
+            List<string> m = Adb.MdnsAddresses("List of discovered mdns services\nadb-X-y\t_adb-tls-connect._tcp\t192.168.1.5:37123\n");
+            Check(m.Count == 1 && m[0] == "192.168.1.5:37123", "parses mdns services");
+            Check(Adb.Pair("1.2.3.4:5 & calc", "123456").StartsWith("Enter the address"), "pairing input is validated");
+            Check(Adb.Connect("x; y").StartsWith("Enter the address"), "connect input is validated");
+            Check(!Adb.Pair("192.168.1.20:37123", "abc").StartsWith("Enter the address"), "a normal address is accepted");
+            Check(Adb.Available && Adb.Run("version").Contains("Android Debug Bridge"), "bundled adb runs and its output is captured");
+        }
+    }
+}
