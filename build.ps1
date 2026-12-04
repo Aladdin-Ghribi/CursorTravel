@@ -34,7 +34,9 @@ if ($LASTEXITCODE) { throw 'Test build failed.' }
 & "$root\build\tests.exe"
 if ($LASTEXITCODE) { throw 'Tests failed.' }
 
-& $csc /nologo /warn:4 /optimize+ /target:winexe /platform:anycpu "/out:$out\CursorTravel.exe" $refs $sources
+$assets = Join-Path $root 'assets'
+$art = "/win32icon:$assets\app.ico", "/resource:$assets\app.ico,app.ico", "/resource:$assets\logo.png,logo.png"
+& $csc /nologo /warn:4 /optimize+ /target:winexe /platform:anycpu "/out:$out\CursorTravel.exe" $refs $art $sources
 if ($LASTEXITCODE) { throw 'Build failed.' }
 
 foreach ($f in $bundle) { Copy-Item (Join-Path $tools $f) (Join-Path $out 'tools') -Force }

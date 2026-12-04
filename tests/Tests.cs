@@ -47,8 +47,173 @@ namespace CursorTravel
         public void Key(KeyInfo k, bool down) { Add("key " + k.Vk + " " + k.Scan + " " + k.Extended + " " + down); }
     }
 
+    // Stands in for the Windows clipboard, so tests never overwrite what the user copied.
+    class FakeClipboard : IClipboardStore
+    {
+        uint sequence = 1;
+        public ClipData Content;
+        public List<string> Files = new List<string>();
+        public int Writes;
+        public uint Sequence { get { lock (this) return sequence; } }
+        public ClipData Read() { lock (this) return Content; }
+        public void Write(ClipData d, List<string> files) { lock (this) { Content = d; Files = files; sequence++; Writes++; } }
+        public void Copy(ClipData d) { lock (this) { Content = d; sequence++; } }
+    }
+
     static class Tests
     {
+        static ClipData Text(string s)
+        {
+            ClipData d = new ClipData();
+            d.Add(ClipKind.Text, System.Text.Encoding.UTF8.GetBytes(s));
+            return d;
+        }
+
+        static string TextOf(FakeClipboard c)
+        {
+            lock (c) return c.Content == null || c.Content.Items.Count == 0 ? null : System.Text.Encoding.UTF8.GetString(c.Content.Items[0].Data);
+        }
+
+        static void ClipTests()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "ct-test-" + Guid.NewGuid().ToString("N"));
+            Config host = new Config();
+            host.Key = Config.NewKey();
+            host.Port = 47830;
+            FakeClipboard pc = new FakeClipboard(), lap = new FakeClipboard();
+            pc.Copy(Text("copied before start"));
+            string notice = "";
+            ClipSync pcSync = new ClipSync(pc, delegate(Action a) { a(); }, 8 * 1024 * 1024, delegate(string s) { notice = s; }, root);
+            ClipSync lapSync = new ClipSync(lap, delegate(Action a) { a(); }, 8 * 1024 * 1024, delegate { }, root);
+            FakeInjector inj = new FakeInjector();
+            using (ComputerTarget t = new ComputerTarget(host, delegate { }))
+            {
+                t.ClipReceived += pcSync.Receive;
+                t.Start();
+                Config cc = new Config();
+                cc.Key = host.Key;
+                cc.Port = host.Port;
+                cc.HostAddress = "127.0.0.1";
+                using (LaptopClient c = new LaptopClient(cc, inj, delegate { }))
+                {
+                    int left = 0;
+                    c.ClipReceived += lapSync.Receive;
+                    c.ControlLeft += delegate { left++; lapSync.Push(c.ClipSender()); };
+                    c.Start();
+                    Check(WaitFor(delegate { return t.Ready && t.ClipSender() != null && c.ClipSender() != null; }), "both sides offer the clipboard");
+
+                    pcSync.Push(t.ClipSender());
+                    Thread.Sleep(200);
+                    Check(lap.Writes == 0, "what was copied before starting stays put");
+
+                    pc.Copy(Text("h\u00e9llo \u0645\u0631\u062d\u0628\u0627"));
+                    pcSync.Push(t.ClipSender());
+                    Check(WaitFor(delegate { return TextOf(lap) == "h\u00e9llo \u0645\u0631\u062d\u0628\u0627"; }), "text goes PC to laptop");
+
+                    t.Leave();
+                    Thread.Sleep(300);
+                    Check(left == 1 && pc.Writes == 0, "a received copy is not echoed back");
+
+                    lap.Copy(Text("from the laptop"));
+                    t.Leave();
+                    Check(WaitFor(delegate { return TextOf(pc) == "from the laptop"; }), "text comes back when control leaves the laptop");
+
+                    byte[] big = new byte[5 * 1024 * 1024];
+                    new Random(7).NextBytes(big);
+                    ClipData image = new ClipData();
+                    image.Add(ClipKind.Png, big);
+                    pc.Copy(image);
+                    int writes = lap.Writes;
+                    // Move the pointer as soon as the transfer starts and see how far it had to wait.
+                    int pieces = 0, seenAt = 0;
+                    Action<byte[]> watch = delegate
+                    {
+                        pieces++;
+                        if (pieces == 1) t.Move(7, 7);
+                        else if (seenAt == 0 && inj.Has("move 7 7")) seenAt = pieces;
+                        Thread.Sleep(1); // a link slower than loopback
+                    };
+                    c.ClipReceived += watch;
+                    pcSync.Push(t.ClipSender());
+                    Check(WaitFor(delegate { return seenAt != 0 || lap.Writes > writes; }) && seenAt > 0 && seenAt < 60, "the pointer keeps moving during a large copy");
+                    Console.WriteLine("        pointer movement arrived after " + seenAt + " of 161 pieces");
+                    Stopwatch took = Stopwatch.StartNew();
+                    Check(WaitFor(delegate { return lap.Writes > writes; }, 20000), "5 MB arrives");
+                    c.ClipReceived -= watch;
+                    Check(WaitFor(delegate { return t.SendBuffer == 8192; }), "small send buffer is back after a large copy");
+
+                    lock (lap) Check(Convert.ToBase64String(lap.Content.Items[0].Data) == Convert.ToBase64String(big), "5 MB is identical");
+
+                    // A second copy replaces one that is still being sent.
+                    pc.Copy(image);
+                    Func<byte[], bool> real = t.ClipSender();
+                    int sentPieces = 0;
+                    bool ended = false;
+                    pcSync.Push(delegate(byte[] m)
+                    {
+                        if (m == null) { bool r = real(null); ended = true; return r; }
+                        sentPieces++;
+                        Thread.Sleep(2);
+                        return real(m);
+                    });
+                    WaitFor(delegate { return sentPieces > 3; });
+                    pc.Copy(Text("newer"));
+                    pcSync.Push(t.ClipSender());
+                    Check(WaitFor(delegate { return ended && TextOf(lap) == "newer"; }) && sentPieces < 161 && WaitFor(delegate { return t.SendBuffer == 8192; }),
+                        "a newer copy cancels the old one and restores the buffer");
+
+                    
+                    Func<byte[], bool> laptopSend = c.ClipSender();
+
+                    laptopSend(new byte[ClipWire.Chunk + 13]);
+                    laptopSend(null);
+                    Check(c.SendBuffer == 8192, "the laptop restores its buffer too");
+                    Console.WriteLine("        5 MB took " + took.ElapsedMilliseconds + " ms on loopback");
+
+                    string src = Path.Combine(root, "src");
+                    Directory.CreateDirectory(Path.Combine(src, "folder", "empty"));
+                    File.WriteAllText(Path.Combine(src, "folder", "a.txt"), "alpha");
+                    File.WriteAllText(Path.Combine(src, "b.txt"), "beta");
+                    ClipData files = new ClipData();
+                    files.Paths = new string[] { Path.Combine(src, "folder"), Path.Combine(src, "b.txt") };
+                    pc.Copy(files);
+                    writes = lap.Writes;
+                    pcSync.Push(t.ClipSender());
+                    Check(WaitFor(delegate { return lap.Writes > writes; }) && lap.Files.Count == 2
+                        && File.ReadAllText(Path.Combine(lap.Files[0], "a.txt")) == "alpha" && Directory.Exists(Path.Combine(lap.Files[0], "empty"))
+                        && File.ReadAllText(lap.Files[1]) == "beta", "files and folders arrive as copies");
+
+                    ClipData huge = new ClipData();
+                    huge.Add(ClipKind.Png, new byte[13 * 1024 * 1024]);
+                    pc.Copy(huge);
+                    writes = lap.Writes;
+                    pcSync.Push(t.ClipSender());
+                    Check(WaitFor(delegate { return notice.Contains("larger than"); }) && lap.Writes == writes, "the size limit is enforced");
+
+                    pc.Copy(null);
+                    pcSync.Push(t.ClipSender());
+                    Thread.Sleep(200);
+                    Check(lap.Writes == writes && t.Ready, "private or empty content is not sent");
+                }
+
+                // A laptop without clipboard support (older version, or switched off).
+                WaitFor(delegate { return !t.Ready; });
+                Config old = new Config();
+                old.Key = host.Key;
+                old.Port = host.Port;
+                old.HostAddress = "127.0.0.1";
+                old.Clipboard = false;
+                using (LaptopClient c = new LaptopClient(old, new FakeInjector(), delegate { }))
+                {
+                    c.Start();
+                    Check(WaitFor(delegate { return t.Ready; }) && t.ClipSender() == null && c.ClipSender() == null, "a laptop without the feature gets no clipboard data");
+                }
+            }
+            Check(!ClipFiles.SafeName("..\\evil") && !ClipFiles.SafeName("C:\\x") && !ClipFiles.SafeName("\\x") && ClipFiles.SafeName("a\\b.txt"), "unsafe file names are rejected");
+            try { Directory.Delete(root, true); }
+            catch (IOException) { }
+        }
+
         static int failures, count;
 
         static void Check(bool ok, string name)
@@ -141,6 +306,7 @@ namespace CursorTravel
             HidTests();
             ConfigTests();
             NetworkTests();
+            ClipTests();
             AdbTests();
             Console.WriteLine(count - failures + "/" + count + " passed");
             return failures == 0 ? 0 : 1;

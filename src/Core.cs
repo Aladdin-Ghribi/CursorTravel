@@ -359,6 +359,8 @@ namespace CursorTravel
         public int Port = 45781;
         public double PhoneSpeed = 1.0;
         public int PhoneReturnPush = 120;
+        public bool Clipboard = true;
+        public int ClipboardLimitMb = 100;
 
         public static Config Load(string path)
         {
@@ -385,6 +387,8 @@ namespace CursorTravel
                     case "phone_speed":
                         if (double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d) && d >= 0.1 && d <= 10) c.PhoneSpeed = d;
                         break;
+                    case "clipboard": c.Clipboard = !v.Equals("off", StringComparison.OrdinalIgnoreCase); break;
+                    case "clipboard_limit_mb": if (int.TryParse(v, out i) && i >= 1 && i <= 500) c.ClipboardLimitMb = i; break;
                     case "phone_return_push": if (int.TryParse(v, out i) && i >= 0 && i <= 5000) c.PhoneReturnPush = i; break;
                 }
             }
@@ -410,7 +414,10 @@ namespace CursorTravel
                 "port=" + Port,
                 "# phone pointer speed multiplier, and how far to push past the edge to come back",
                 "phone_speed=" + PhoneSpeed.ToString(CultureInfo.InvariantCulture),
-                "phone_return_push=" + PhoneReturnPush
+                "phone_return_push=" + PhoneReturnPush,
+                "# copy and paste follows you between the computers: on or off, and the largest copy sent",
+                "clipboard=" + (Clipboard ? "on" : "off"),
+                "clipboard_limit_mb=" + ClipboardLimitMb
             });
         }
 

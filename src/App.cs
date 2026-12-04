@@ -9,59 +9,27 @@ using Microsoft.Win32;
 
 namespace CursorTravel
 {
-    /// <summary>Small banner shown while another device has the mouse and keyboard.</summary>
-    class Banner : Form
-    {
-        readonly Label label = new Label();
-
-        public Banner()
-        {
-            FormBorderStyle = FormBorderStyle.None;
-            ShowInTaskbar = false;
-            TopMost = true;
-            StartPosition = FormStartPosition.Manual;
-            BackColor = Color.FromArgb(30, 30, 30);
-            label.ForeColor = Color.White;
-            label.Dock = DockStyle.Fill;
-            label.TextAlign = ContentAlignment.MiddleCenter;
-            label.Font = new Font("Segoe UI", 10);
-            Controls.Add(label);
-        }
-
-        protected override bool ShowWithoutActivation { get { return true; } }
-
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                CreateParams p = base.CreateParams;
-                p.ExStyle |= 0x08000000 | 0x00000080 | 0x00000020 | 0x00080000; // no-activate, tool window, click-through, layered
-                return p;
-            }
-        }
-
-        public void ShowFor(string device)
-        {
-            label.Text = "Controlling " + device + "  -  Ctrl+Alt+Esc to come back";
-            Rectangle s = Screen.PrimaryScreen.Bounds;
-            Size = new Size(s.Width / 3, s.Height / 22);
-            Location = new Point(s.Left + (s.Width - Width) / 2, s.Top);
-            Opacity = 0.9;
-            Show();
-        }
-    }
-
     class MainForm : Form
     {
         readonly string configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "cursortravel.ini");
         Config cfg;
 
-        readonly RadioButton mainRole = new RadioButton(), laptopRole = new RadioButton();
-        readonly TextBox keyBox = new TextBox(), hostBox = new TextBox(), pairAddress = new TextBox(), pairCode = new TextBox();
-        readonly ComboBox computerSide = new ComboBox(), phoneSide = new ComboBox();
-        readonly Button newKey = new Button(), apply = new Button(), pair = new Button();
-        readonly Label computerStatus = new Label(), phoneStatus = new Label(), hint = new Label();
-        readonly GroupBox mainGroup = new GroupBox(), laptopGroup = new GroupBox();
+        readonly Segment mainRole = new Segment(), laptopRole = new Segment();
+        readonly InputField keyField = new InputField("XXXX-XXXX-XXXX-XXXX", true), hostField = new InputField("Found automatically"),
+            addressField = new InputField("Phone IP:port"), codeField = new InputField("6-digit code");
+        readonly DeskMap desk = new DeskMap();
+        readonly ActionButton newKey = new ActionButton(), apply = new ActionButton(true), pair = new ActionButton();
+        readonly StatusLine computerStatus = new StatusLine(), phoneStatus = new StatusLine();
+        readonly Caption hint = new Caption(8.5f, Theme.Muted);
+        readonly Card keyCard = new Card(), deskCard = new Card(), phoneCard = new Card(), hostCard = new Card();
+        readonly Toggle clipboardBox = new Toggle();
+        readonly PictureBox logo = new PictureBox();
+        readonly Caption title = new Caption(15, Theme.Text, true), subtitle = new Caption(9, Theme.Muted);
+        TextBox keyBox { get { return keyField.Box; } }
+        TextBox hostBox { get { return hostField.Box; } }
+        TextBox pairAddress { get { return addressField.Box; } }
+        TextBox pairCode { get { return codeField.Box; } }
+        ClipSync clip;
         readonly NotifyIcon tray = new NotifyIcon();
         readonly Banner banner = new Banner();
         readonly System.Windows.Forms.Timer watchdog = new System.Windows.Forms.Timer();
@@ -84,53 +52,23 @@ namespace CursorTravel
             startHidden = !firstRun && cfg.Key.Length > 0;
 
             Text = "CursorTravel";
-            SuspendLayout();
-            Font = new Font("Segoe UI", 9);
-            ClientSize = new Size(440, 480);
+            using (Graphics g = CreateGraphics()) Theme.Scale = g.DpiX / 96f;
+            Font = Theme.Font(9);
+            BackColor = Theme.Back;
+            ForeColor = Theme.Text;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            Icon = SystemIcons.Application;
-
-            Place(this, mainRole, "This PC has the mouse and keyboard", 14, 10, 400);
-            Place(this, laptopRole, "This is the laptop (it gets controlled)", 14, 34, 400);
-            Place(this, new Label(), "Pairing key (same on both computers):", 14, 66, 400);
-            Place(this, keyBox, cfg.Key, 14, 88, 300);
-            Place(this, newKey, "New key", 324, 86, 100);
-
-            mainGroup.SetBounds(14, 120, 412, 226);
-            mainGroup.Text = "Where is each device, seen from this PC?";
-            Controls.Add(mainGroup);
-            Place(mainGroup, new Label(), "Laptop", 12, 30, 70);
-            Side(computerSide, 90, 26, cfg.ComputerSide);
-            Place(mainGroup, new Label(), "Phone", 12, 62, 70);
-            Side(phoneSide, 90, 58, cfg.PhoneSide);
-            Place(mainGroup, new Label(), "First time only - on the phone: Developer options > Wireless", 12, 98, 395);
-            Place(mainGroup, new Label(), "debugging > Pair device with pairing code. Type both here:", 12, 116, 395);
-            Place(mainGroup, new Label(), "IP:port", 12, 148, 70);
-            Place(mainGroup, pairAddress, "", 90, 145, 180);
-            Place(mainGroup, new Label(), "Code", 12, 180, 70);
-            Place(mainGroup, pairCode, "", 90, 177, 100);
-            Place(mainGroup, pair, "Connect", 280, 175, 110);
-            Place(mainGroup, new Label(), "Not found later? Enter the main screen's IP:port, no code.", 12, 204, 395);
-            pairCode.TextChanged += delegate { pair.Text = pairCode.Text.Trim().Length == 0 ? "Connect" : "Pair phone"; };
-
-            laptopGroup.SetBounds(14, 120, 412, 100);
-            laptopGroup.Text = "Main PC";
-            Controls.Add(laptopGroup);
-            Place(laptopGroup, new Label(), "Address (leave empty to find it automatically)", 12, 28, 390);
-            Place(laptopGroup, hostBox, cfg.HostAddress, 12, 54, 220);
-
-            Place(this, apply, "Save and start", 14, 350, 140);
-            Place(this, hint, "Closing this window keeps CursorTravel running in the tray.", 14, 386, 412);
-            Place(this, computerStatus, "", 14, 410, 412);
-            computerStatus.Height = 34;
-            Place(this, phoneStatus, "", 14, 446, 412);
-            phoneStatus.Height = 30;
-            computerStatus.AutoSize = phoneStatus.AutoSize = false;
+            Icon = Theme.AppIcon(SystemInformation.IconSize);
+            Build();
 
             mainRole.Checked = cfg.IsMain;
             laptopRole.Checked = !cfg.IsMain;
+            keyBox.Text = cfg.Key;
+            hostBox.Text = cfg.HostAddress;
+            desk.LaptopSide = cfg.ComputerSide;
+            desk.PhoneSide = cfg.PhoneSide;
+            clipboardBox.Checked = cfg.Clipboard;
             string generated = firstRun ? cfg.Key : null;
             mainRole.CheckedChanged += delegate
             {
@@ -145,18 +83,18 @@ namespace CursorTravel
             newKey.Click += delegate { keyBox.Text = Config.NewKey(); };
             apply.Click += delegate { Apply(); };
             pair.Click += delegate { PairPhone(); };
+            pairCode.TextChanged += delegate { pair.Text = pairCode.Text.Trim().Length == 0 ? "Connect" : "Pair phone"; pair.Invalidate(); };
             ShowRole();
-            AutoScaleDimensions = new SizeF(96, 96);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            ResumeLayout(false);
-            PerformLayout();
 
-            ContextMenu menu = new ContextMenu();
-            menu.MenuItems.Add("Settings", delegate { ShowSettings(); });
-            menu.MenuItems.Add("Exit", delegate { ShowSettings(); exiting = true; Close(); });
-            tray.Icon = SystemIcons.Application;
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Renderer = new ToolStripProfessionalRenderer(new DarkMenuColors());
+            menu.ShowImageMargin = false;
+            menu.Items.Add("Settings", null, delegate { ShowSettings(); });
+            menu.Items.Add("Exit", null, delegate { ShowSettings(); exiting = true; Close(); });
+            foreach (ToolStripItem item in menu.Items) item.ForeColor = Theme.Text;
+            tray.Icon = Theme.AppIcon(SystemInformation.SmallIconSize);
             tray.Text = "CursorTravel";
-            tray.ContextMenu = menu;
+            tray.ContextMenuStrip = menu;
             tray.Visible = true;
             tray.DoubleClick += delegate { ShowSettings(); };
 
@@ -188,27 +126,84 @@ namespace CursorTravel
             Activate();
         }
 
-        static void Place(Control parent, Control c, string text, int x, int y, int width)
+        static void Put(Control parent, Control c, int x, int y, int w, int h, string text = null)
         {
-            c.Text = text;
-            c.SetBounds(x, y, width, c is Button ? 28 : c is Label ? 18 : 24);
+            if (text != null) c.Text = text;
+            c.Bounds = Theme.R(x, y, w, h);
             parent.Controls.Add(c);
         }
 
-        void Side(ComboBox box, int x, int y, Side value)
+        void Build()
         {
-            box.DropDownStyle = ComboBoxStyle.DropDownList;
-            box.Items.AddRange(new object[] { "Not used", "Left", "Right", "Above", "Below" });
-            box.SelectedIndex = (int)value;
-            box.SetBounds(x, y, 180, 24);
-            mainGroup.Controls.Add(box);
+            logo.Image = Theme.Logo();
+            logo.SizeMode = PictureBoxSizeMode.Zoom;
+            Put(this, logo, 24, 16, 48, 48);
+            Put(this, title, 84, 15, 360, 28, "CursorTravel");
+            Put(this, subtitle, 86, 43, 360, 20, "One mouse and keyboard. Just push the edge.");
+
+            Put(this, mainRole, 24, 78, 214, 34, "Main PC");
+            Put(this, laptopRole, 242, 78, 214, 34, "Laptop");
+
+            keyCard.Title = "Pairing key";
+            keyCard.Note = "Same on both computers";
+            Put(this, keyCard, 24, 122, 432, 76);
+            Put(keyCard, keyField, 13, 34, 308, 31);
+            Put(keyCard, newKey, 329, 34, 90, 31, "New key");
+
+            deskCard.Title = "Your desk";
+            deskCard.Note = "Drag each device to where it sits";
+            Put(this, deskCard, 24, 208, 432, 220);
+            Put(deskCard, desk, 13, 36, 406, 172);
+
+            phoneCard.Title = "Android phone";
+            phoneCard.Note = "Wireless debugging, first time only";
+            Put(this, phoneCard, 24, 438, 432, 100);
+            Put(phoneCard, addressField, 13, 34, 186, 31);
+            Put(phoneCard, codeField, 207, 34, 108, 31);
+            Put(phoneCard, pair, 323, 34, 96, 31, "Connect");
+            Caption help = new Caption(8.5f, Theme.Muted);
+            help.BackColor = Theme.Surface;
+            Put(phoneCard, help, 12, 73, 408, 18, "Pair with the 6-digit code, or leave it empty to connect by address.");
+
+            hostCard.Title = "Main PC address";
+            hostCard.Note = "Leave empty to find it automatically";
+            Put(this, hostCard, 24, 208, 432, 76);
+            Put(hostCard, hostField, 13, 34, 406, 31);
+
+            Put(this, clipboardBox, 24, 0, 250, 36, "Copy and paste follows me");
+            Put(this, apply, 316, 0, 140, 36, "Save and start");
+            Put(this, computerStatus, 24, 0, 432, 22);
+            Put(this, phoneStatus, 24, 0, 432, 22);
+            Put(this, hint, 22, 0, 434, 34, "Closing this window keeps CursorTravel running near the clock.");
         }
 
         void ShowRole()
         {
-            mainGroup.Visible = mainRole.Checked;
-            laptopGroup.Visible = !mainRole.Checked;
-            newKey.Visible = mainRole.Checked;
+            bool main = mainRole.Checked;
+            deskCard.Visible = phoneCard.Visible = main;
+            hostCard.Visible = !main;
+            newKey.Visible = main;
+            keyField.Width = Theme.S(main ? 308 : 406);
+            // Scrolling is only for screens too short to show everything.
+            AutoScrollPosition = Point.Empty;
+            AutoScroll = false;
+            int y = main ? 550 : 298;
+            clipboardBox.Top = apply.Top = Theme.S(y);
+            computerStatus.Top = Theme.S(y + 48);
+            phoneStatus.Top = Theme.S(y + 70);
+            phoneStatus.Visible = main;
+            hint.Top = Theme.S(y + (main ? 98 : 76));
+            int height = Theme.S(y + (main ? 130 : 108));
+            Rectangle area = Screen.FromControl(this).WorkingArea;
+            int room = area.Height - Theme.S(48);
+            ClientSize = new Size(Theme.S(480) + (height > room ? SystemInformation.VerticalScrollBarWidth : 0), Math.Min(height, room));
+            AutoScroll = height > room;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Theme.DarkTitleBar(Handle);
         }
 
         void Apply()
@@ -216,9 +211,10 @@ namespace CursorTravel
             Config next = Config.Load(configPath);
             next.IsMain = mainRole.Checked;
             next.Key = keyBox.Text.Trim().ToUpperInvariant();
-            next.ComputerSide = (CursorTravel.Side)computerSide.SelectedIndex;
-            next.PhoneSide = (CursorTravel.Side)phoneSide.SelectedIndex;
+            next.ComputerSide = desk.LaptopSide;
+            next.PhoneSide = desk.PhoneSide;
             next.HostAddress = hostBox.Text.Trim();
+            next.Clipboard = clipboardBox.Checked;
             if (Config.NormalizeKey(next.Key).Length < 16)
             {
                 MessageBox.Show(this, "Enter the full 16-character pairing key shown on the main PC.", Text);
@@ -239,7 +235,7 @@ namespace CursorTravel
             StartServices();
         }
 
-        Action<string> Status(Label label)
+        Action<string> Status(Control label)
         {
             int mine = generation;
             return delegate(string s)
@@ -259,6 +255,27 @@ namespace CursorTravel
             };
         }
 
+        ClipSync NewClipSync()
+        {
+            if (!cfg.Clipboard) return null;
+            ClipFiles.CleanOld(ClipFiles.Root, TimeSpan.FromDays(1));
+            Action<string> label = Status(hint);
+            Action<string> notice = delegate(string s)
+            {
+                label(s);
+                // The window is usually hidden, so say it next to the clock as well.
+                OnUi(delegate { tray.ShowBalloonTip(3000, "CursorTravel", s, ToolTipIcon.Info); });
+            };
+            return new ClipSync(new WinClipboard(), OnUi, cfg.ClipboardLimitMb * 1024L * 1024L, notice);
+        }
+
+        void OnUi(Action a)
+        {
+            if (IsDisposed) return;
+            try { BeginInvoke(a); }
+            catch (InvalidOperationException) { }
+        }
+
         void StartServices()
         {
             StopServices();
@@ -270,6 +287,14 @@ namespace CursorTravel
                 {
                     injector = new WinInjector();
                     client = new LaptopClient(cfg, injector, Status(computerStatus));
+                    clip = NewClipSync();
+                    if (clip != null)
+                    {
+                        ClipSync c = clip;
+                        LaptopClient lc = client;
+                        lc.ClipReceived += c.Receive;
+                        lc.ControlLeft += delegate { OnUi(delegate { c.Push(lc.ClipSender()); }); };
+                    }
                     client.Start();
                     return;
                 }
@@ -283,6 +308,8 @@ namespace CursorTravel
                     computer.Returned += delegate(ITarget t, float ratio) { r.ReturnFrom(t, ratio); };
                     ComputerTarget pc = computer;
                     computer.Lost += delegate { r.Drop(pc); };
+                    clip = NewClipSync();
+                    if (clip != null) computer.ClipReceived += clip.Receive;
                     computer.Start();
                     targets.Add(computer);
                 }
@@ -320,6 +347,7 @@ namespace CursorTravel
             phone = null;
             client = null;
             injector = null;
+            clip = null;
             banner.Hide();
         }
 
@@ -329,6 +357,7 @@ namespace CursorTravel
             string name = t == null ? null : t.Name;
             BeginInvoke((MethodInvoker)delegate
             {
+                if (t != null && t == computer && clip != null) clip.Push(computer.ClipSender());
                 if (name == null) banner.Hide();
                 else banner.ShowFor(name);
             });

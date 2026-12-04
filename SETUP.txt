@@ -6,8 +6,8 @@ All devices must be on the same Wi-Fi / router.
 
 MAIN PC (the one with the mouse and keyboard)
  1. Unzip the folder somewhere you can write to (Desktop is fine). Run CursorTravel.exe.
- 2. Keep "This PC has the mouse and keyboard".
- 3. Choose where the laptop and the phone sit: Left, Right, Above, Below or Not used.
+ 2. Keep "Main PC" selected.
+ 3. On the desk map, drag the laptop and phone to the side where each one sits (or to "off").
  4. Note the pairing key. Click "Save and start".
  5. If Windows Firewall asks (for CursorTravel or adb), allow access on PRIVATE networks.
     If "Windows protected your PC" appears, click "More info", then "Run anyway".
@@ -15,7 +15,7 @@ MAIN PC (the one with the mouse and keyboard)
 
 LAPTOP (Windows)
  1. Copy CursorTravel.zip to it (a USB stick or your network), unzip, run CursorTravel.exe.
- 2. Select "This is the laptop", type the same pairing key, click "Save and start".
+ 2. Select "Laptop", type the same pairing key, click "Save and start".
  3. It finds the PC by itself. If it does not, type the PC's address (shown on the PC).
 
 ANDROID PHONE (Android 11 or newer)
@@ -35,9 +35,16 @@ USING IT
  - Push it back against the opposite edge to return.
  - Ctrl+Alt+Esc brings the mouse and keyboard back to the PC.
  - Last resort: Ctrl+Alt+Del, choose Lock, sign in again.
+ - Copy and paste follows you: copy text, a picture or files, move to the other computer, paste.
+   Copies up to 100 MB. Pasted files are copies. Entries that password managers mark as private
+   are not sent. Turn it off with the "Copy and paste follows me" switch. Computers only, not the phone.
+ - Big copies take a few seconds; wait for the "ready to paste" note near the clock.
+ - Something copied with the laptop's own keyboard or touchpad reaches the PC the next time you
+   move back from the laptop.
  - Closing the window keeps it running near the clock. Right-click the icon > Exit to quit.
 
 SETTINGS FILE (cursortravel.ini, created next to the program)
+ clipboard_limit_mb=100  largest copy that is sent to the other computer (1-500)
  phone_speed=1          raise or lower the phone pointer speed
  phone_return_push=120  raise if you jump back from the phone too early, lower if it is hard to return
  Restart the program after editing.

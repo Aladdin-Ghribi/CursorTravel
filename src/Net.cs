@@ -13,7 +13,7 @@ namespace CursorTravel
 {
     public static class Msg
     {
-        public const byte Ping = 1, Enter = 2, Leave = 3, Move = 4, Button = 5, Wheel = 6, Key = 7, Return = 8, Hello = 9;
+        public const byte Ping = 1, Enter = 2, Leave = 3, Move = 4, Button = 5, Wheel = 6, Key = 7, Return = 8, Hello = 9, Clip = 10;
 
         public static byte[] Make(byte type, Action<BinaryWriter> body = null)
         {
@@ -32,7 +32,8 @@ namespace CursorTravel
     public class SecureChannel : IDisposable
     {
         static readonly byte[] Magic = Encoding.ASCII.GetBytes("CTR1");
-        const int MaxFrame = 1024;
+        const int MaxFrame = 65535;
+        const byte CanClip = 1;
 
         readonly TcpClient tcp;
         readonly NetworkStream stream;
@@ -55,22 +56,41 @@ namespace CursorTravel
             stream.WriteTimeout = 3000;
         }
 
-        public static SecureChannel AsHost(TcpClient tcp, string pairingKey)
+        /// <summary>The other side understands clipboard messages. Older versions do not.</summary>
+        public bool PeerClipboard { get; private set; }
+        bool offerClipboard;
+
+        internal int SendBuffer { get { return tcp.SendBufferSize; } }
+
+        /// <summary>Allows a bigger send buffer while a large copy is under way.</summary>
+        public void Bulk(bool on)
+        {
+            tcp.SendBufferSize = on ? 128 * 1024 : 8192;
+        }
+
+        void SendHello()
+        {
+            Send(Msg.Make(Msg.Hello, delegate(BinaryWriter w) { w.Write(offerClipboard ? CanClip : (byte)0); }));
+        }
+
+        public static SecureChannel AsHost(TcpClient tcp, string pairingKey, bool clipboard = false)
         {
             SecureChannel c = new SecureChannel(tcp);
+            c.offerClipboard = clipboard;
             byte[] ns = c.Random(16);
             c.stream.Write(Magic, 0, 4);
             c.stream.Write(ns, 0, 16);
             byte[] nc = c.ReadExact(16);
             c.Derive(pairingKey, ns, nc, true);
-            c.Send(Msg.Make(Msg.Hello));
+            c.SendHello();
             c.ExpectHello();
             return c;
         }
 
-        public static SecureChannel AsClient(TcpClient tcp, string pairingKey)
+        public static SecureChannel AsClient(TcpClient tcp, string pairingKey, bool clipboard = false)
         {
             SecureChannel c = new SecureChannel(tcp);
+            c.offerClipboard = clipboard;
             byte[] m = c.ReadExact(4);
             for (int i = 0; i < 4; i++)
                 if (m[i] != Magic[i]) throw new InvalidDataException("Not a CursorTravel host");
@@ -79,7 +99,7 @@ namespace CursorTravel
             c.stream.Write(nc, 0, 16);
             c.Derive(pairingKey, ns, nc, false);
             c.ExpectHello(); // the host proves it knows the key before we accept anything
-            c.Send(Msg.Make(Msg.Hello));
+            c.SendHello();
             return c;
         }
 
@@ -87,6 +107,7 @@ namespace CursorTravel
         {
             byte[] h = Receive();
             if (h.Length < 1 || h[0] != Msg.Hello) throw new InvalidDataException("Bad greeting");
+            PeerClipboard = offerClipboard && h.Length > 1 && (h[1] & CanClip) != 0;
         }
 
         void Derive(string pairingKey, byte[] ns, byte[] nc, bool host)
@@ -402,6 +423,33 @@ namespace CursorTravel
 
         public event Action<ITarget, float> Returned;
         public event Action Lost;
+        public event Action<byte[]> ClipReceived;
+
+        internal int SendBuffer { get { Link l = link; return l == null ? 0 : l.Channel.SendBuffer; } }
+
+        /// <summary>
+        /// Sends clipboard messages to the connected laptop, or null when that is not possible.
+        /// Passing null to the sender ends the transfer.
+        /// </summary>
+        public Func<byte[], bool> ClipSender()
+        {
+            Link l = link;
+            if (l == null || !l.Channel.PeerClipboard) return null;
+            AutoResetEvent sent = new AutoResetEvent(false);
+            return delegate(byte[] m)
+            {
+                if (link != l) return false;
+                if (m == null)
+                {
+                    // Back to the small buffer that keeps the pointer responsive.
+                    l.Queue.Post(delegate { l.Channel.Bulk(false); sent.Set(); });
+                    return sent.WaitOne(10000);
+                }
+                // One piece at a time through the same queue, so pointer movement slips in between.
+                l.Queue.Post(delegate { l.Channel.Bulk(true); l.Channel.Send(m); sent.Set(); });
+                return sent.WaitOne(10000) && link == l;
+            };
+        }
 
         public ComputerTarget(Config cfg, Action<string> status)
         {
@@ -454,7 +502,7 @@ namespace CursorTravel
             try
             {
                 SecureChannel ch;
-                try { ch = SecureChannel.AsHost(tcp, cfg.Key); }
+                try { ch = SecureChannel.AsHost(tcp, cfg.Key, cfg.Clipboard); }
                 finally { Interlocked.Decrement(ref handshakes); }
                 l = new Link { Channel = ch };
                 Link mine = l;
@@ -478,6 +526,11 @@ namespace CursorTravel
                     {
                         Action<ITarget, float> h = Returned;
                         if (h != null && link == l) h(this, BitConverter.ToSingle(m, 1));
+                    }
+                    else if (m.Length > 0 && m[0] == Msg.Clip && ch.PeerClipboard)
+                    {
+                        Action<byte[]> c = ClipReceived;
+                        if (c != null && link == l) c(m);
                     }
                 }
             }
@@ -581,6 +634,35 @@ namespace CursorTravel
             this.status = status;
         }
 
+        public event Action<byte[]> ClipReceived;
+        /// <summary>Control went back to the main PC.</summary>
+        public event Action ControlLeft;
+
+        internal int SendBuffer { get { SecureChannel c = current; return c == null ? 0 : c.SendBuffer; } }
+
+        /// <summary>
+        /// Sends clipboard messages to the main PC, or null when that is not possible.
+        /// Passing null to the sender ends the transfer.
+        /// </summary>
+        public Func<byte[], bool> ClipSender()
+        {
+            SecureChannel c = current;
+            if (c == null || !c.PeerClipboard) return null;
+            return delegate(byte[] m)
+            {
+                if (current != c || disposed) return false;
+                try
+                {
+                    c.Bulk(m != null);
+                    if (m == null) return true;
+                    c.Send(m);
+                }
+                catch (Exception) { c.Dispose(); return false; }
+                Thread.Sleep(0); // let heartbeats take their turn
+                return true;
+            };
+        }
+
         public void Start()
         {
             Thread t = new Thread(Run);
@@ -618,7 +700,7 @@ namespace CursorTravel
                 IAsyncResult a = tcp.BeginConnect(host, cfg.Port, null, null);
                 if (!a.AsyncWaitHandle.WaitOne(3000)) throw new IOException("no answer from " + host);
                 tcp.EndConnect(a);
-                ch = SecureChannel.AsClient(tcp, cfg.Key);
+                ch = SecureChannel.AsClient(tcp, cfg.Key, cfg.Clipboard);
                 current = ch;
                 if (disposed) return;
                 SecureChannel c = ch;
@@ -632,6 +714,7 @@ namespace CursorTravel
             }
             finally
             {
+                current = null;
                 injector.Leave(); // never leave a key stuck after a drop
                 if (ping != null) ping.Dispose();
                 if (ch != null) ch.Dispose();
@@ -659,7 +742,19 @@ namespace CursorTravel
                 if (back.HasValue)
                     ch.Send(Msg.Make(Msg.Return, delegate(BinaryWriter w) { w.Write(back.Value); }));
             }
-            if (m != null) Handle(m);
+            if (m == null) return;
+            if (m.Length > 0 && m[0] == Msg.Clip)
+            {
+                Action<byte[]> c = ClipReceived;
+                if (c != null && ch.PeerClipboard) c(m);
+                return;
+            }
+            Handle(m);
+            if (m.Length > 0 && m[0] == Msg.Leave)
+            {
+                Action left = ControlLeft;
+                if (left != null) left();
+            }
         }
 
         void Handle(byte[] m)
