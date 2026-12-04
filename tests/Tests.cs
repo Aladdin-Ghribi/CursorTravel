@@ -1,6 +1,7 @@
 // Offline tests. They never hook, move or type on the real desktop.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
@@ -67,8 +68,74 @@ namespace CursorTravel
             return f();
         }
 
+        static void KeyReplayTests()
+        {
+            // vk, captured scan, captured E0 flag -> expected scan, expected E0 flag
+            Replay("right shift flagged extended by the hook", new KeyInfo(0xA1, 0x36, true), 0x36, false);
+            Replay("left shift", new KeyInfo(0xA0, 0x2A, false), 0x2A, false);
+            Replay("right ctrl keeps E0", new KeyInfo(0xA3, 0x1D, true), 0x1D, true);
+            Replay("AltGr's extra ctrl", new KeyInfo(0xA2, 0x21D, false), 0x1D, false);
+            Replay("right alt keeps E0", new KeyInfo(0xA5, 0x38, true), 0x38, true);
+            Replay("space", new KeyInfo(0x20, 0x39, false), 0x39, false);
+            Replay("arrow keeps E0", new KeyInfo(0x26, 0x48, true), 0x48, true);
+            Check(InputHook.Captures(0x41, 0, IntPtr.Zero), "capture: physical key");
+            Check(InputHook.Captures(0x20, 0x10, new IntPtr(0x54435552)), "capture: Space re-typed by another program");
+            Check(!InputHook.Captures(0x20, 0x10, WinInjector.Translate(new KeyInfo(0x20, 0x39, false), true).extra), "capture: our own replay is ignored");
+            Check(!InputHook.Captures(0xE7, 0x10, IntPtr.Zero), "capture: injected text characters are ignored");
+        }
+
+        static void Replay(string name, KeyInfo captured, int scan, bool extended)
+        {
+            Native.KEYBDINPUT i = WinInjector.Translate(captured, true);
+            Native.KEYBDINPUT up = WinInjector.Translate(captured, false);
+            Check(i.wScan == scan && i.wVk == 0 && i.dwFlags == (extended ? 9u : 8u) && up.dwFlags == (i.dwFlags | 2u), "replay: " + name);
+        }
+
+        static void QueueTests()
+        {
+            List<string> sent = new List<string>();
+            int x = 0, y = 0, frames = 0;
+            Stopwatch clock = Stopwatch.StartNew();
+            long lastSent = 0;
+            using (SendQueue q = new SendQueue(
+                delegate(int dx, int dy) { lock (sent) { x += dx; y += dy; frames++; lastSent = clock.ElapsedMilliseconds; sent.Add("move " + dx); } },
+                delegate { }))
+            {
+                // A fast mouse: one movement per millisecond.
+                int moves = 0;
+                while (clock.ElapsedMilliseconds < 1000)
+                {
+                    q.Move(1, 2);
+                    moves++;
+                    Thread.Sleep(1);
+                }
+                long end = clock.ElapsedMilliseconds;
+                Check(WaitFor(delegate { lock (sent) return x == moves && y == moves * 2; }), "no movement is lost");
+                Console.WriteLine("        " + moves + " movements sent as " + frames + " frames, tail " + (lastSent - end) + " ms");
+                Check(frames <= 270 && frames < moves / 2, "fast movement is rate limited");
+                Check(lastSent - end < 25, "the last movement is not held back");
+
+                Thread.Sleep(20);
+                lock (sent) sent.Clear();
+                q.Move(1, 0);
+                q.Move(2, 0);
+                q.Post(delegate { lock (sent) sent.Add("click"); });
+                q.Move(5, 0);
+                WaitFor(delegate { lock (sent) return sent.Contains("move 5"); });
+                lock (sent)
+                {
+                    int click = sent.IndexOf("click"), before = 0;
+                    for (int i = 0; i < click; i++) before += int.Parse(sent[i].Substring(5));
+                    Check(click >= 0 && before == 3 && sent[sent.Count - 1] == "move 5", "clicks stay in order with movement");
+                }
+            }
+        }
+
         static int Main()
         {
+            Native.EnablePreciseTimers();
+            KeyReplayTests();
+            QueueTests();
             EdgeTests();
             RouterTests();
             HidTests();

@@ -38,13 +38,18 @@ namespace CursorTravel
         readonly NetworkStream stream;
         readonly object writeGate = new object();
         readonly RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider();
-        byte[] sendEnc, sendMac, recvEnc, recvMac;
+        // Reused for every frame: creating these per mouse movement is expensive.
+        readonly Aes sendAes = Aes.Create(), recvAes = Aes.Create();
+        HMACSHA256 sendMac, recvMac;
+        byte[] sendEnc, recvEnc;
         long sendSeq, recvSeq;
 
         SecureChannel(TcpClient tcp)
         {
             this.tcp = tcp;
             tcp.NoDelay = true;
+            // A small buffer makes a slow link back up into SendQueue, where movements merge.
+            tcp.SendBufferSize = 8192;
             stream = tcp.GetStream();
             stream.ReadTimeout = 5000;
             stream.WriteTimeout = 3000;
@@ -96,10 +101,13 @@ namespace CursorTravel
             };
             byte[] he = k("host-enc"), hm = k("host-mac"), ce = k("client-enc"), cm = k("client-mac");
             sendEnc = host ? he : ce;
-            sendMac = host ? hm : cm;
+            sendMac = new HMACSHA256(host ? hm : cm);
             recvEnc = host ? ce : he;
-            recvMac = host ? cm : hm;
+            recvMac = new HMACSHA256(host ? cm : hm);
         }
+
+        /// <summary>True when more data from the other side is already waiting.</summary>
+        public bool HasData { get { return stream.DataAvailable; } }
 
         public void Send(byte[] plain)
         {
@@ -107,8 +115,7 @@ namespace CursorTravel
             {
                 byte[] iv = Random(16);
                 byte[] ct;
-                using (Aes aes = Aes.Create())
-                using (ICryptoTransform t = aes.CreateEncryptor(sendEnc, iv))
+                using (ICryptoTransform t = sendAes.CreateEncryptor(sendEnc, iv))
                     ct = t.TransformFinalBlock(plain, 0, plain.Length);
                 byte[] body = Concat(iv, ct);
                 byte[] mac = Mac(sendMac, sendSeq++, body);
@@ -132,15 +139,13 @@ namespace CursorTravel
             if (diff != 0) throw new InvalidDataException("Authentication failed (wrong pairing key?)");
             byte[] iv = new byte[16];
             Buffer.BlockCopy(body, 0, iv, 0, 16);
-            using (Aes aes = Aes.Create())
-            using (ICryptoTransform t = aes.CreateDecryptor(recvEnc, iv))
+            using (ICryptoTransform t = recvAes.CreateDecryptor(recvEnc, iv))
                 return t.TransformFinalBlock(body, 16, body.Length - 16);
         }
 
-        static byte[] Mac(byte[] key, long seq, byte[] body)
+        static byte[] Mac(HMACSHA256 h, long seq, byte[] body)
         {
-            using (HMACSHA256 h = new HMACSHA256(key))
-                return h.ComputeHash(Concat(BitConverter.GetBytes(seq), body));
+            return h.ComputeHash(Concat(BitConverter.GetBytes(seq), body));
         }
 
         byte[] Random(int n)
@@ -186,10 +191,15 @@ namespace CursorTravel
 
     /// <summary>
     /// Sends queued work on its own thread so the input hook never waits on the network.
-    /// Consecutive pointer movements are merged when the link falls behind.
+    /// Pointer movements are merged and sent at most every few milliseconds, so a fast-polling
+    /// mouse cannot flood the Wi-Fi with tiny packets that then arrive late.
     /// </summary>
     public class SendQueue : IDisposable
     {
+        const int MoveIntervalMs = 4;
+        readonly System.Diagnostics.Stopwatch sinceMove = System.Diagnostics.Stopwatch.StartNew();
+        long lastMoveMs = -MoveIntervalMs;
+
         class Item
         {
             public bool IsMove;
@@ -245,10 +255,20 @@ namespace CursorTravel
                     Item i;
                     lock (items)
                     {
-                        while (items.Count == 0 && !closed) Monitor.Wait(items);
-                        if (closed) return;
+                        while (true)
+                        {
+                            while (items.Count == 0 && !closed) Monitor.Wait(items);
+                            if (closed) return;
+                            // A lone movement waits out the interval (still collecting deltas);
+                            // anything queued behind it sends it at once, keeping the order.
+                            if (items.Count > 1 || !items.First.Value.IsMove) break;
+                            long wait = lastMoveMs + MoveIntervalMs - sinceMove.ElapsedMilliseconds;
+                            if (wait <= 0) break;
+                            Monitor.Wait(items, (int)wait);
+                        }
                         i = items.First.Value;
                         items.RemoveFirst();
+                        if (i.IsMove) lastMoveMs = sinceMove.ElapsedMilliseconds;
                     }
                     if (i.IsMove) sendMove(i.Dx, i.Dy);
                     else i.Run();
@@ -565,6 +585,8 @@ namespace CursorTravel
         {
             Thread t = new Thread(Run);
             t.IsBackground = true;
+            // Busy programs on the laptop must not delay the pointer.
+            t.Priority = ThreadPriority.Highest;
             t.Start();
         }
 
@@ -606,7 +628,7 @@ namespace CursorTravel
                     catch (Exception) { c.Dispose(); }
                 }, null, 1000, 1000);
                 status("Connected to " + host);
-                while (!disposed) Handle(ch, ch.Receive());
+                while (!disposed) Pump(ch);
             }
             finally
             {
@@ -617,7 +639,30 @@ namespace CursorTravel
             }
         }
 
-        void Handle(SecureChannel ch, byte[] m)
+        /// <summary>
+        /// Handles the next message. Movements that piled up while the laptop was busy are applied
+        /// as one jump to the latest position instead of being replayed late, one by one.
+        /// </summary>
+        void Pump(SecureChannel ch)
+        {
+            byte[] m = ch.Receive();
+            int dx = 0, dy = 0, merged = 0;
+            while (m != null && m.Length >= 9 && m[0] == Msg.Move)
+            {
+                dx += BitConverter.ToInt32(m, 1);
+                dy += BitConverter.ToInt32(m, 5);
+                m = ++merged < 256 && ch.HasData ? ch.Receive() : null;
+            }
+            if (merged > 0)
+            {
+                float? back = injector.Move(dx, dy);
+                if (back.HasValue)
+                    ch.Send(Msg.Make(Msg.Return, delegate(BinaryWriter w) { w.Write(back.Value); }));
+            }
+            if (m != null) Handle(m);
+        }
+
+        void Handle(byte[] m)
         {
             BinaryReader r = new BinaryReader(new MemoryStream(m));
             switch (r.ReadByte())
@@ -628,12 +673,6 @@ namespace CursorTravel
                     break;
                 case Msg.Leave:
                     injector.Leave();
-                    break;
-                case Msg.Move:
-                    int dx = r.ReadInt32();
-                    float? back = injector.Move(dx, r.ReadInt32());
-                    if (back.HasValue)
-                        ch.Send(Msg.Make(Msg.Return, delegate(BinaryWriter w) { w.Write(back.Value); }));
                     break;
                 case Msg.Button:
                     int b = r.ReadByte();

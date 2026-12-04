@@ -16,6 +16,8 @@ namespace CursorTravel
             WM_RBUTTONDOWN = 0x204, WM_RBUTTONUP = 0x205, WM_MBUTTONDOWN = 0x207, WM_MBUTTONUP = 0x208,
             WM_MOUSEWHEEL = 0x20A, WM_XBUTTONDOWN = 0x20B, WM_XBUTTONUP = 0x20C, WM_MOUSEHWHEEL = 0x20E;
         public const uint LLMHF_INJECTED = 1, LLKHF_EXTENDED = 1, LLKHF_INJECTED = 0x10;
+        /// <summary>Marks the input we replay, so it is never captured again.</summary>
+        public static readonly IntPtr OwnInput = new IntPtr(0x43545231);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT { public int X, Y; }
@@ -64,6 +66,26 @@ namespace CursorTravel
         public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
+
+        [DllImport("winmm.dll")]
+        static extern uint timeBeginPeriod(uint ms);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll")]
+        static extern bool SetProcessInformation(IntPtr process, int infoClass, ref PowerThrottling info, int size);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct PowerThrottling { public uint Version, ControlMask, StateMask; }
+
+        /// <summary>Millisecond-accurate waits, also while we only live in the tray.</summary>
+        public static void EnablePreciseTimers()
+        {
+            timeBeginPeriod(1);
+            // Windows 11 would otherwise ignore the request for programs without a visible window.
+            PowerThrottling p = new PowerThrottling { Version = 1, ControlMask = 4, StateMask = 0 };
+            try { SetProcessInformation(GetCurrentProcess(), 4, ref p, Marshal.SizeOf(typeof(PowerThrottling))); }
+            catch (EntryPointNotFoundException) { }
+        }
 
         public static void EnableDpiAwareness()
         {
@@ -190,7 +212,7 @@ namespace CursorTravel
                 if (code >= 0)
                 {
                     Native.KBDLLHOOKSTRUCT s = (Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.KBDLLHOOKSTRUCT));
-                    if ((s.flags & Native.LLKHF_INJECTED) == 0)
+                    if (Captures(s.vkCode, s.flags, s.extra))
                     {
                         int m = (int)wParam;
                         bool down = m == Native.WM_KEYDOWN || m == Native.WM_SYSKEYDOWN;
@@ -201,6 +223,17 @@ namespace CursorTravel
             }
             catch (Exception) { router.Release(); }
             return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+        }
+
+        /// <summary>
+        /// Some programs (hold-to-talk tools, remappers) take a key away and type it again
+        /// themselves, so injected keys must be forwarded too. Only our own replays and
+        /// text-character injections, which carry no real key, are left alone.
+        /// </summary>
+        internal static bool Captures(uint vk, uint flags, IntPtr extra)
+        {
+            if ((flags & Native.LLKHF_INJECTED) == 0) return true;
+            return extra != Native.OwnInput && vk != 0xE7; // VK_PACKET
         }
 
         void Unhook()
@@ -233,6 +266,8 @@ namespace CursorTravel
         readonly HashSet<int> buttons = new HashSet<int>();
         readonly Dictionary<int, KeyInfo> keys = new Dictionary<int, KeyInfo>();
         Side side = Side.Off; // where this laptop sits relative to the main PC
+        readonly System.Diagnostics.Stopwatch sinceMove = new System.Diagnostics.Stopwatch();
+        Point position;
 
         public void Enter(Side s, float ratio)
         {
@@ -261,8 +296,17 @@ namespace CursorTravel
             lock (gate)
             {
                 if (side == Side.Off) return null;
-                Native.POINT c;
-                if (!Native.GetCursorPos(out c)) return null; // locked or secure desktop
+                // While moves are streaming, the system cursor lags behind what we already sent
+                // (especially when the program under it is busy), and adding to that stale value
+                // loses movement. Only read it back after a pause, e.g. if the touchpad was used.
+                if (!sinceMove.IsRunning || sinceMove.ElapsedMilliseconds > 250)
+                {
+                    Native.POINT now;
+                    if (!Native.GetCursorPos(out now)) return null; // locked or secure desktop
+                    position = new Point(now.X, now.Y);
+                }
+                sinceMove.Restart();
+                Point c = position;
                 Rectangle b = screen.Bounds;
                 int x = c.X + dx, y = c.Y + dy;
                 Side back = Edges.Opposite(side);
@@ -308,6 +352,8 @@ namespace CursorTravel
         // Absolute positioning avoids applying this machine's mouse acceleration a second time.
         void MoveTo(int x, int y)
         {
+            position = new Point(x, y);
+            sinceMove.Restart();
             Rectangle b = screen.Bounds;
             int nx = (int)(((long)(x - b.Left) * 65536 + b.Width - 1) / b.Width);
             int ny = (int)(((long)(y - b.Top) * 65536 + b.Height - 1) / b.Height);
@@ -328,6 +374,24 @@ namespace CursorTravel
 
         void SendKey(KeyInfo k, bool down)
         {
+            Native.INPUT input = new Native.INPUT();
+            input.type = 1;
+            input.u.keyboard = Translate(k, down);
+            Send(input);
+        }
+
+        // Modifier keys by virtual key: the scan code and E0 prefix they really have. The capture
+        // hook can flag Right Shift as extended, and replaying that produces no key at all.
+        static readonly Dictionary<int, KeyInfo> modifiers = new Dictionary<int, KeyInfo> {
+            { 0xA0, new KeyInfo(0xA0, 0x2A, false) }, { 0xA1, new KeyInfo(0xA1, 0x36, false) },
+            { 0xA2, new KeyInfo(0xA2, 0x1D, false) }, { 0xA3, new KeyInfo(0xA3, 0x1D, true) },
+            { 0xA4, new KeyInfo(0xA4, 0x38, false) }, { 0xA5, new KeyInfo(0xA5, 0x38, true) },
+            { 0x5B, new KeyInfo(0x5B, 0x5B, true) }, { 0x5C, new KeyInfo(0x5C, 0x5C, true) } };
+
+        internal static Native.KEYBDINPUT Translate(KeyInfo k, bool down)
+        {
+            KeyInfo fixedKey;
+            if (modifiers.TryGetValue(k.Vk, out fixedKey)) k = fixedKey;
             Native.KEYBDINPUT i = new Native.KEYBDINPUT();
             // Media/browser keys, Pause and Num Lock are only reliable by virtual key.
             bool byVk = k.Scan == 0 || (k.Vk >= 0xA6 && k.Vk <= 0xB7) || k.Vk == 0x13 || k.Vk == 0x90;
@@ -339,10 +403,8 @@ namespace CursorTravel
             }
             if (k.Extended) i.dwFlags |= KEY_EXTENDED;
             if (!down) i.dwFlags |= KEY_UP;
-            Native.INPUT input = new Native.INPUT();
-            input.type = 1;
-            input.u.keyboard = i;
-            Send(input);
+            i.extra = Native.OwnInput;
+            return i;
         }
 
         void SendMouse(int x, int y, uint data, uint flags)

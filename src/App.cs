@@ -400,6 +400,7 @@ namespace CursorTravel
                     return;
                 }
                 Native.EnableDpiAwareness();
+                Native.EnablePreciseTimers();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 MainForm form = new MainForm();
