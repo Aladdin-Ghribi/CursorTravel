@@ -351,6 +351,19 @@ namespace CursorTravel
                 Check(same, "the sound arrives unchanged, at its own sample rate");
                 Check(WaitFor(delegate { return source.Quiet; }), "the laptop goes quiet only after the PC confirms it hears it");
                 Check(WaitFor(delegate { return pcStatus.Contains("sound plays here") && lapStatus.Contains("sound plays on the main PC"); }), "both windows say where the sound plays");
+                FakeSource first = source;
+                t.SetSound(false);
+                Check(WaitFor(delegate { return first.Disposed; }), "switching sound off on the PC stops it at once");
+                long before = sink.Length;
+                Thread.Sleep(300);
+                Check(sink.Length == before, "and nothing more is played");
+                t.SetSound(true);
+                Check(WaitFor(delegate { return source != first && source != null && sink.Length > before; }), "switching it back on resumes the sound");
+                FakeSource second = source;
+                c.SetSound(false);
+                Check(WaitFor(delegate { return second.Disposed; }), "switching sound off on the laptop stops it at once");
+                c.SetSound(true);
+                Check(WaitFor(delegate { return source != second && !source.Disposed; }), "switching it back on there resumes the sound");
                 c.Dispose();
                 Check(WaitFor(delegate { return source.Disposed; }), "closing the laptop side stops the capture and its speakers come back");
             }
@@ -521,6 +534,29 @@ namespace CursorTravel
             Check(r.Key(esc, false) && r.Key(ctrl, false) && r.Key(alt, false), "their releases do not leak to this PC");
             Check(s.Cursor.X == 1914, "cursor returns at the same edge");
             Check(!r.Key(a, true) && !r.Key(a, false), "typing is local again");
+
+            KeyInfo right = new KeyInfo(0x27, 0x4D, true), left = new KeyInfo(0x25, 0x4B, true);
+            t.Log.Clear();
+            Check(!r.Key(ctrl, true) && !r.Key(alt, true), "Ctrl and Alt still reach this PC");
+            Check(r.Key(right, true) && r.Active == t && t.Log.Contains("enter"), "Ctrl+Alt+Right jumps to the device on the right");
+            Check(r.Key(right, true) && r.Key(right, false) && !t.Log.Contains("key 39 True") && !t.Log.Contains("key 39 False"), "the arrow is swallowed, held or released");
+            Check(!r.Key(ctrl, false) && !r.Key(alt, false), "Ctrl and Alt are released here, where they were pressed");
+            Check(r.Key(a, true) && r.Key(a, false) && t.Log.Contains("key 65 True"), "typing goes to the device after the jump");
+            r.Key(ctrl, true);
+            r.Key(alt, true);
+            Check(r.Key(right, true) && r.Active == t && t.Log.Contains("key 39 True"), "Ctrl+Alt+Right on the device is ordinary input there");
+            r.Key(right, false);
+            Check(r.Key(left, true) && r.Active == null && t.Log.Contains("leave"), "Ctrl+Alt+Left comes back to this PC");
+            Check(r.Key(left, false) && r.Key(ctrl, false) && r.Key(alt, false), "and its releases do not leak to this PC");
+            r.Key(ctrl, true);
+            r.Key(alt, true);
+            Check(!r.Key(left, true) && !r.Key(left, false) && r.Active == null, "no device on the left: Ctrl+Alt+Left stays an ordinary shortcut");
+            KeyInfo sKey = new KeyInfo(0x53, 0x1F, false);
+            int toggles = 0;
+            r.SoundShortcut += delegate { toggles++; };
+            Check(r.Key(sKey, true) && r.Key(sKey, true) && r.Key(sKey, false) && toggles == 1, "Ctrl+Alt+S switches the laptop sound once and is swallowed");
+            r.Key(ctrl, false);
+            r.Key(alt, false);
 
             Thread.Sleep(300);
             r.MouseMove(new Point(1919, 500));

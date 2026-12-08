@@ -131,6 +131,8 @@ namespace CursorTravel
         bool firstSwitch = true;
 
         public event Action<ITarget> ActiveChanged;
+        /// <summary>Ctrl+Alt+S was pressed: switch the laptop sound on or off.</summary>
+        public event Action SoundShortcut;
 
         public Router(IScreen screen)
         {
@@ -210,11 +212,46 @@ namespace CursorTravel
             lock (gate)
             {
                 CheckAlive();
-                if (active != null && down && key.Vk == VkEscape && Held(0xA2, 0xA3, 0x11) && Held(0xA4, 0xA5, 0x12))
+                bool ctrlAlt = down && Held(0xA2, 0xA3, 0x11) && Held(0xA4, 0xA5, 0x12);
+                if (active != null && ctrlAlt && key.Vk == VkEscape)
                 {
                     keyOwner[KeyId(key)] = active; // so the Esc key-up is swallowed too
                     ReturnLocked(lastRatio);
                     return true;
+                }
+                Action toggle = SoundShortcut;
+                if (ctrlAlt && key.Vk == 0x53 && toggle != null && !keyOwner.ContainsKey(KeyId(key)))
+                {
+                    keyOwner[KeyId(key)] = Swallowed;
+                    toggle();
+                    return true;
+                }
+                // Ctrl+Alt+arrow jumps to the device on that side, without pushing against the edge.
+                // Games keep the pointer away from the edges, so this is the way over while playing.
+                Side toward = ArrowSide(key.Vk);
+                if (ctrlAlt && toward != Side.Off && !keyOwner.ContainsKey(KeyId(key)))
+                {
+                    if (active == null)
+                    {
+                        foreach (ITarget t in targets)
+                        {
+                            if (!t.Ready || t.Side != toward) continue;
+                            keyOwner[KeyId(key)] = Swallowed;
+                            lastRatio = 0.5f;
+                            active = t;
+                            MarkSwitch();
+                            screen.SetCursor(screen.Center);
+                            t.Enter(lastRatio);
+                            Raise();
+                            return true;
+                        }
+                    }
+                    else if (toward == Edges.Opposite(active.Side))
+                    {
+                        keyOwner[KeyId(key)] = Swallowed;
+                        ReturnLocked(lastRatio);
+                        return true;
+                    }
                 }
                 return Route(keyOwner, KeyId(key), down, delegate(ITarget t) { t.Key(key, down); }, key.Vk);
             }
@@ -265,6 +302,34 @@ namespace CursorTravel
         // ----- internals -----
 
         readonly Dictionary<int, int> vkOfKey = new Dictionary<int, int>();
+
+        /// <summary>Owner of a shortcut key: its release goes nowhere.</summary>
+        static readonly ITarget Swallowed = new NoTarget();
+
+        class NoTarget : ITarget
+        {
+            public string Name { get { return ""; } }
+            public bool Ready { get { return false; } }
+            public Side Side { get { return Side.Off; } }
+            public void Enter(float ratio) { }
+            public void Leave() { }
+            public bool Move(int dx, int dy) { return false; }
+            public void Button(int button, bool down) { }
+            public void Wheel(int delta, bool horizontal) { }
+            public void Key(KeyInfo k, bool down) { }
+        }
+
+        static Side ArrowSide(int vk)
+        {
+            switch (vk)
+            {
+                case 0x25: return Side.Left;
+                case 0x26: return Side.Top;
+                case 0x27: return Side.Right;
+                case 0x28: return Side.Bottom;
+                default: return Side.Off;
+            }
+        }
 
         static int KeyId(KeyInfo k)
         {

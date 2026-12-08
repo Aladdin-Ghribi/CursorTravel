@@ -33,7 +33,12 @@ ANDROID PHONE (Android 11 or newer)
 USING IT
  - Push the mouse against the chosen edge of the PC screen to move to that device.
  - Push it back against the opposite edge to return.
+ - Ctrl+Alt+arrow jumps straight to the device on that side (Ctrl+Alt+Right for a laptop on the
+   right), useful in games that keep the pointer away from the screen edges. The opposite arrow,
+   or Ctrl+Alt+Esc, comes back.
  - Ctrl+Alt+Esc brings the mouse and keyboard back to the PC.
+ - Ctrl+Alt+S turns the laptop sound in the PC headset on or off. The sound switches in both windows
+   also work at once, no need to click "Save and start".
  - Last resort: Ctrl+Alt+Del, choose Lock, sign in again.
  - Copy and paste follows you: copy text, a picture or files, move to the other computer, paste.
    Copies up to 100 MB. Pasted files are copies. Entries that password managers mark as private

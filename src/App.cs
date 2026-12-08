@@ -84,6 +84,7 @@ namespace CursorTravel
                 ShowRole();
             };
             newKey.Click += delegate { keyBox.Text = Config.NewKey(); };
+            soundBox.CheckedChanged += delegate { SetSound(soundBox.Checked); };
             apply.Click += delegate { Apply(); };
             pair.Click += delegate { PairPhone(); };
             pairCode.TextChanged += delegate { pair.Text = pairCode.Text.Trim().Length == 0 ? "Connect" : "Pair phone"; pair.Invalidate(); };
@@ -322,16 +323,22 @@ namespace CursorTravel
                 }
                 router = new Router(new WinScreen());
                 router.ActiveChanged += OnActiveChanged;
+                router.SoundShortcut += delegate
+                {
+                    OnUi(delegate
+                    {
+                        if (computer == null) return;
+                        soundBox.Checked = !soundBox.Checked;
+                        tray.ShowBalloonTip(2000, "CursorTravel", soundBox.Checked ? "Laptop sound: in this PC's headset" : "Laptop sound: back on the laptop", ToolTipIcon.Info);
+                    });
+                };
                 Router r = router;
                 List<ITarget> targets = new List<ITarget>();
                 if (cfg.ComputerSide != CursorTravel.Side.Off)
                 {
                     computer = new ComputerTarget(cfg, Status(computerStatus));
-                    if (cfg.Sound)
-                    {
-                        player = new SoundPlayer(Status(hint));
-                        computer.SoundSink = player;
-                    }
+                    player = new SoundPlayer(Status(hint)); // idle until sound arrives
+                    computer.SoundSink = player;
                     computer.Returned += delegate(ITarget t, float ratio) { r.ReturnFrom(t, ratio); };
                     ComputerTarget pc = computer;
                     computer.Lost += delegate { r.Drop(pc); };
@@ -378,6 +385,25 @@ namespace CursorTravel
             injector = null;
             clip = null;
             banner.Hide();
+        }
+
+        /// <summary>The sound switch takes effect at once and is remembered, no restart needed.</summary>
+        void SetSound(bool on)
+        {
+            if (cfg == null || cfg.Sound == on || cfg.IsMain != mainRole.Checked) return;
+            cfg.Sound = on;
+            if (computer != null) computer.SetSound(on);
+            if (client != null) client.SetSound(on);
+            try
+            {
+                if (File.Exists(configPath))
+                {
+                    Config saved = Config.Load(configPath);
+                    saved.Sound = on;
+                    saved.Save(configPath);
+                }
+            }
+            catch (Exception) { } // still applied for now
         }
 
         void OnActiveChanged(ITarget t)

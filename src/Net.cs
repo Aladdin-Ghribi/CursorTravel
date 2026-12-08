@@ -420,6 +420,7 @@ namespace CursorTravel
         {
             public SecureChannel Channel;
             public SendQueue Queue;
+            public IPAddress Address;
         }
 
         readonly Config cfg;
@@ -439,6 +440,32 @@ namespace CursorTravel
         public ISoundSink SoundSink;
         SoundReceiver sound;
         bool hearing;
+        volatile bool soundOn;
+
+        /// <summary>Turns the laptop sound on or off right away, without reconnecting.</summary>
+        public void SetSound(bool on)
+        {
+            soundOn = on;
+            Link l = link;
+            if (l != null) l.Queue.Post(delegate { AskForSound(l); });
+        }
+
+        /// <summary>Tells the laptop to send its sound here, or to stop. Runs on the link's queue.</summary>
+        void AskForSound(Link l)
+        {
+            if (sound == null || !l.Channel.PeerSound || link != l) return;
+            if (soundOn)
+            {
+                sound.Accept(l.Address, new SoundPackets(l.Channel.SoundEnc, l.Channel.SoundMac));
+                int port = sound.Port;
+                l.Channel.Send(Msg.Make(Msg.Sound, delegate(BinaryWriter w) { w.Write((byte)1); w.Write(port); }));
+            }
+            else
+            {
+                sound.Accept(null, null);
+                l.Channel.Send(Msg.Make(Msg.Sound, delegate(BinaryWriter w) { w.Write((byte)0); }));
+            }
+        }
 
         internal int SendBuffer { get { Link l = link; return l == null ? 0 : l.Channel.SendBuffer; } }
 
@@ -481,7 +508,8 @@ namespace CursorTravel
             listener = new TcpListener(IPAddress.Any, cfg.Port);
             listener.Start();
             discovery = Discovery.Serve(cfg.Port);
-            if (cfg.Sound && SoundSink != null)
+            soundOn = cfg.Sound;
+            if (SoundSink != null)
             {
                 try { sound = new SoundReceiver(cfg.Port + 2, SoundSink); }
                 catch (SocketException e) { status("Laptop sound is off: " + e.Message); }
@@ -492,7 +520,7 @@ namespace CursorTravel
                 if (l == null) return;
                 l.Queue.Post(delegate { l.Channel.Send(Msg.Make(Msg.Ping)); });
                 // Tell the laptop its sound arrives here, so it may quiet its own speakers.
-                bool now = sound != null && l.Channel.PeerSound && sound.Hearing;
+                bool now = sound != null && soundOn && l.Channel.PeerSound && sound.Hearing;
                 if (now) l.Queue.Post(delegate { l.Channel.Send(Msg.Make(Msg.Sound, delegate(BinaryWriter w) { w.Write((byte)2); })); });
                 if (now != hearing)
                 {
@@ -533,7 +561,7 @@ namespace CursorTravel
                 SecureChannel ch;
                 try { ch = SecureChannel.AsHost(tcp, cfg.Key, cfg.Clipboard, sound != null); }
                 finally { Interlocked.Decrement(ref handshakes); }
-                l = new Link { Channel = ch };
+                l = new Link { Channel = ch, Address = ((IPEndPoint)tcp.Client.RemoteEndPoint).Address };
                 Link mine = l;
                 l.Queue = new SendQueue(
                     delegate(int dx, int dy) { mine.Channel.Send(Msg.Make(Msg.Move, delegate(BinaryWriter w) { w.Write(dx); w.Write(dy); })); },
@@ -549,12 +577,7 @@ namespace CursorTravel
                 }
                 hearing = false;
                 status("Laptop: connected");
-                if (ch.PeerSound && sound != null)
-                {
-                    sound.Accept(((IPEndPoint)tcp.Client.RemoteEndPoint).Address, new SoundPackets(ch.SoundEnc, ch.SoundMac));
-                    int port = sound.Port;
-                    Post(Msg.Make(Msg.Sound, delegate(BinaryWriter w) { w.Write((byte)1); w.Write(port); }));
-                }
+                if (soundOn) l.Queue.Post(delegate { AskForSound(mine); });
                 while (true)
                 {
                     byte[] m = ch.Receive();
@@ -567,6 +590,11 @@ namespace CursorTravel
                     {
                         Action<byte[]> c = ClipReceived;
                         if (c != null && link == l) c(m);
+                    }
+                    else if (m.Length >= 2 && m[0] == Msg.Sound && m[1] == 3 && soundOn)
+                    {
+                        // The laptop's switch was turned back on.
+                        l.Queue.Post(delegate { AskForSound(mine); });
                     }
                 }
             }
@@ -667,6 +695,7 @@ namespace CursorTravel
 
         public LaptopClient(Config cfg, IInjector injector, Action<string> status)
         {
+            soundAllowed = cfg.Sound;
             this.cfg = cfg;
             this.injector = injector;
             this.status = status;
@@ -677,6 +706,7 @@ namespace CursorTravel
         /// <summary>Captures this laptop's sound for the main PC; null leaves sound off.</summary>
         public SoundSource SoundSource;
         SoundSender sound;
+        volatile bool soundAllowed;
         IPAddress hostIp;
         string connectedTo;
         bool playingThere;
@@ -746,7 +776,7 @@ namespace CursorTravel
                 IAsyncResult a = tcp.BeginConnect(host, cfg.Port, null, null);
                 if (!a.AsyncWaitHandle.WaitOne(3000)) throw new IOException("no answer from " + host);
                 tcp.EndConnect(a);
-                ch = SecureChannel.AsClient(tcp, cfg.Key, cfg.Clipboard, cfg.Sound && SoundSource != null);
+                ch = SecureChannel.AsClient(tcp, cfg.Key, cfg.Clipboard, SoundSource != null);
                 hostIp = ((IPEndPoint)tcp.Client.RemoteEndPoint).Address;
                 connectedTo = host;
                 playingThere = false;
@@ -852,10 +882,12 @@ namespace CursorTravel
             if (ch == null || !ch.PeerSound || SoundSource == null) return;
             if (kind == 1)
             {
+                if (!soundAllowed) return;
                 int port = r.ReadInt32();
                 StopSound();
                 if (port > 0 && port < 65536)
                     sound = new SoundSender(new IPEndPoint(hostIp, port), new SoundPackets(ch.SoundEnc, ch.SoundMac), SoundSource);
+                if (!soundAllowed) StopSound(); // switched off meanwhile
             }
             else if (kind == 2)
             {
@@ -863,6 +895,17 @@ namespace CursorTravel
                 if (s != null) s.Heard();
             }
             else StopSound();
+        }
+
+        /// <summary>Turns sending this laptop's sound on or off right away.</summary>
+        public void SetSound(bool on)
+        {
+            soundAllowed = on;
+            if (!on) { StopSound(); return; }
+            SecureChannel c = current;
+            if (c != null && c.PeerSound && sound == null)
+                try { c.Send(Msg.Make(Msg.Sound, delegate(BinaryWriter w) { w.Write((byte)3); })); }
+                catch (Exception) { c.Dispose(); }
         }
 
         void StopSound()
