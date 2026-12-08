@@ -22,7 +22,9 @@ namespace CursorTravel
         readonly StatusLine computerStatus = new StatusLine(), phoneStatus = new StatusLine();
         readonly Caption hint = new Caption(8.5f, Theme.Muted);
         readonly Card keyCard = new Card(), deskCard = new Card(), phoneCard = new Card(), hostCard = new Card();
-        readonly Toggle clipboardBox = new Toggle();
+        readonly Toggle clipboardBox = new Toggle(), soundBox = new Toggle();
+        SoundPlayer player;
+        internal static readonly string muteMarker = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "cursortravel.muted");
         readonly PictureBox logo = new PictureBox();
         readonly Caption title = new Caption(15, Theme.Text, true), subtitle = new Caption(9, Theme.Muted);
         TextBox keyBox { get { return keyField.Box; } }
@@ -69,6 +71,7 @@ namespace CursorTravel
             desk.LaptopSide = cfg.ComputerSide;
             desk.PhoneSide = cfg.PhoneSide;
             clipboardBox.Checked = cfg.Clipboard;
+            soundBox.Checked = cfg.Sound;
             string generated = firstRun ? cfg.Key : null;
             mainRole.CheckedChanged += delegate
             {
@@ -171,6 +174,7 @@ namespace CursorTravel
             Put(hostCard, hostField, 13, 34, 406, 31);
 
             Put(this, clipboardBox, 24, 0, 250, 36, "Copy and paste follows me");
+            Put(this, soundBox, 24, 0, 270, 36);
             Put(this, apply, 316, 0, 140, 36, "Save and start");
             Put(this, computerStatus, 24, 0, 432, 22);
             Put(this, phoneStatus, 24, 0, 432, 22);
@@ -188,7 +192,12 @@ namespace CursorTravel
             AutoScrollPosition = Point.Empty;
             AutoScroll = false;
             int y = main ? 550 : 298;
-            clipboardBox.Top = apply.Top = Theme.S(y);
+            soundBox.Text = main ? "Hear the laptop's sound here" : "Play my sound on the main PC";
+            soundBox.Invalidate();
+            clipboardBox.Top = Theme.S(y);
+            soundBox.Top = Theme.S(y + 38);
+            apply.Top = Theme.S(y + 19);
+            y += 38;
             computerStatus.Top = Theme.S(y + 48);
             phoneStatus.Top = Theme.S(y + 70);
             phoneStatus.Visible = main;
@@ -198,6 +207,13 @@ namespace CursorTravel
             int room = area.Height - Theme.S(48);
             ClientSize = new Size(Theme.S(480) + (height > room ? SystemInformation.VerticalScrollBarWidth : 0), Math.Min(height, room));
             AutoScroll = height > room;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            // Windows is shutting down: bring the laptop speakers back before the program is ended.
+            if (m.Msg == 0x16 && m.WParam != IntPtr.Zero) StopServices();
+            base.WndProc(ref m);
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -215,6 +231,7 @@ namespace CursorTravel
             next.PhoneSide = desk.PhoneSide;
             next.HostAddress = hostBox.Text.Trim();
             next.Clipboard = clipboardBox.Checked;
+            next.Sound = soundBox.Checked;
             if (Config.NormalizeKey(next.Key).Length < 16)
             {
                 MessageBox.Show(this, "Enter the full 16-character pairing key shown on the main PC.", Text);
@@ -287,6 +304,11 @@ namespace CursorTravel
                 {
                     injector = new WinInjector();
                     client = new LaptopClient(cfg, injector, Status(computerStatus));
+                    Action<string> soundStatus = Status(hint);
+                    client.SoundSource = delegate(Action<byte[], int, int> sound, Func<bool> silence)
+                    {
+                        return new SoundCapture(sound, soundStatus, muteMarker, silence);
+                    };
                     clip = NewClipSync();
                     if (clip != null)
                     {
@@ -305,6 +327,11 @@ namespace CursorTravel
                 if (cfg.ComputerSide != CursorTravel.Side.Off)
                 {
                     computer = new ComputerTarget(cfg, Status(computerStatus));
+                    if (cfg.Sound)
+                    {
+                        player = new SoundPlayer(Status(hint));
+                        computer.SoundSink = player;
+                    }
                     computer.Returned += delegate(ITarget t, float ratio) { r.ReturnFrom(t, ratio); };
                     ComputerTarget pc = computer;
                     computer.Lost += delegate { r.Drop(pc); };
@@ -340,12 +367,14 @@ namespace CursorTravel
             if (computer != null) computer.Dispose();
             if (phone != null) phone.Dispose();
             if (client != null) client.Dispose();
+            if (player != null) player.Dispose();
             if (injector != null) injector.Leave();
             hook = null;
             router = null;
             computer = null;
             phone = null;
             client = null;
+            player = null;
             injector = null;
             clip = null;
             banner.Hide();
@@ -428,6 +457,7 @@ namespace CursorTravel
                     MessageBox.Show("CursorTravel is already running. Look for its icon near the clock.", "CursorTravel");
                     return;
                 }
+                SoundCapture.RepairMute(MainForm.muteMarker); // in case the program was ended while the laptop was quiet
                 Native.EnableDpiAwareness();
                 Native.EnablePreciseTimers();
                 Application.EnableVisualStyles();

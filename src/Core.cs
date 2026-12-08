@@ -361,6 +361,7 @@ namespace CursorTravel
         public int PhoneReturnPush = 120;
         public bool Clipboard = true;
         public int ClipboardLimitMb = 100;
+        public bool Sound = true;
 
         public static Config Load(string path)
         {
@@ -389,6 +390,7 @@ namespace CursorTravel
                         break;
                     case "clipboard": c.Clipboard = !v.Equals("off", StringComparison.OrdinalIgnoreCase); break;
                     case "clipboard_limit_mb": if (int.TryParse(v, out i) && i >= 1 && i <= 500) c.ClipboardLimitMb = i; break;
+                    case "sound": c.Sound = !v.Equals("off", StringComparison.OrdinalIgnoreCase); break;
                     case "phone_return_push": if (int.TryParse(v, out i) && i >= 0 && i <= 5000) c.PhoneReturnPush = i; break;
                 }
             }
@@ -417,7 +419,9 @@ namespace CursorTravel
                 "phone_return_push=" + PhoneReturnPush,
                 "# copy and paste follows you between the computers: on or off, and the largest copy sent",
                 "clipboard=" + (Clipboard ? "on" : "off"),
-                "clipboard_limit_mb=" + ClipboardLimitMb
+                "clipboard_limit_mb=" + ClipboardLimitMb,
+                "# play the laptop sound on the main PC (its own speakers go quiet meanwhile): on or off",
+                "sound=" + (Sound ? "on" : "off")
             });
         }
 

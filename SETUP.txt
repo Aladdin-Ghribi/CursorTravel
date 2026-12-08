@@ -38,6 +38,10 @@ USING IT
  - Copy and paste follows you: copy text, a picture or files, move to the other computer, paste.
    Copies up to 100 MB. Pasted files are copies. Entries that password managers mark as private
    are not sent. Turn it off with the "Copy and paste follows me" switch. Computers only, not the phone.
+ - Laptop sound in your PC headset: what plays on the laptop (YouTube, calls, games) is heard on the
+   main PC, mixed with the PC's own sound, while the laptop's speakers stay quiet. Both windows say
+   "sound plays" once it works. Set the volume on the PC. Turn it off with the sound switch on
+   either computer. If the laptop stays muted after a crash, starting CursorTravel again fixes it.
  - Big copies take a few seconds; wait for the "ready to paste" note near the clock.
  - Something copied with the laptop's own keyboard or touchpad reaches the PC the next time you
    move back from the laptop.
@@ -45,6 +49,7 @@ USING IT
 
 SETTINGS FILE (cursortravel.ini, created next to the program)
  clipboard_limit_mb=100  largest copy that is sent to the other computer (1-500)
+ sound=on               play the laptop sound on the main PC (on or off)
  phone_speed=1          raise or lower the phone pointer speed
  phone_return_push=120  raise if you jump back from the phone too early, lower if it is hard to return
  Restart the program after editing.

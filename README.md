@@ -15,6 +15,7 @@ include what the program needs, and the Android helpers are inside the zip.
 - Works over your own Wi-Fi. No Bluetooth, account or cloud service.
 - Drag each device on the desk map to where it sits: left, right, above or below.
 - Copy and paste follows the pointer between the PC and the laptop.
+- Hear the laptop in the headset on your main PC, as if it were plugged into the laptop.
 - Laptop traffic is encrypted and authenticated with a pairing key.
 - Android is controlled as a real mouse and keyboard through Wireless debugging (Android 11+).
 - `Ctrl+Alt+Esc` brings control back to the main PC.
@@ -26,6 +27,12 @@ Copy on one computer, push the pointer across, and paste on the other.
 - Plain and formatted text, images, files and folders, up to 100 MB (adjustable in the settings file).
 - Entries that password managers mark as private are not sent.
 - Works between the two Windows computers, not the phone. Switch it off in the window at any time.
+
+## Laptop sound
+
+Whatever plays on the laptop is heard on the main PC, mixed with the PC's own sound, and the
+laptop's speakers stay quiet meanwhile. It travels over your Wi-Fi, encrypted with the pairing key,
+and arrives a few hundredths of a second behind the picture. Set the volume on the PC.
 
 ## Updating
 
@@ -46,7 +53,7 @@ This compiles with the C# compiler included in Windows, runs the tests and write
 `dist\CursorTravel.zip`. The first build downloads the Android helpers from the official scrcpy
 release and verifies their checksum.
 
-Pushing a tag such as `v1.1.0` builds and publishes a new release.
+Pushing a tag such as `v1.2.0` builds and publishes a new release.
 
 ## Credits
 

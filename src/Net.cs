@@ -13,7 +13,7 @@ namespace CursorTravel
 {
     public static class Msg
     {
-        public const byte Ping = 1, Enter = 2, Leave = 3, Move = 4, Button = 5, Wheel = 6, Key = 7, Return = 8, Hello = 9, Clip = 10;
+        public const byte Ping = 1, Enter = 2, Leave = 3, Move = 4, Button = 5, Wheel = 6, Key = 7, Return = 8, Hello = 9, Clip = 10, Sound = 11;
 
         public static byte[] Make(byte type, Action<BinaryWriter> body = null)
         {
@@ -33,7 +33,7 @@ namespace CursorTravel
     {
         static readonly byte[] Magic = Encoding.ASCII.GetBytes("CTR1");
         const int MaxFrame = 65535;
-        const byte CanClip = 1;
+        const byte CanClip = 1, CanSound = 2;
 
         readonly TcpClient tcp;
         readonly NetworkStream stream;
@@ -58,7 +58,12 @@ namespace CursorTravel
 
         /// <summary>The other side understands clipboard messages. Older versions do not.</summary>
         public bool PeerClipboard { get; private set; }
-        bool offerClipboard;
+        bool offerClipboard, offerSound;
+
+        /// <summary>Both sides want the laptop sound played on the main PC.</summary>
+        public bool PeerSound { get; private set; }
+        /// <summary>Keys for the laptop sound packets, bound to this connection.</summary>
+        public byte[] SoundEnc, SoundMac;
 
         internal int SendBuffer { get { return tcp.SendBufferSize; } }
 
@@ -70,13 +75,14 @@ namespace CursorTravel
 
         void SendHello()
         {
-            Send(Msg.Make(Msg.Hello, delegate(BinaryWriter w) { w.Write(offerClipboard ? CanClip : (byte)0); }));
+            Send(Msg.Make(Msg.Hello, delegate(BinaryWriter w) { w.Write((byte)((offerClipboard ? CanClip : 0) | (offerSound ? CanSound : 0))); }));
         }
 
-        public static SecureChannel AsHost(TcpClient tcp, string pairingKey, bool clipboard = false)
+        public static SecureChannel AsHost(TcpClient tcp, string pairingKey, bool clipboard = false, bool sound = false)
         {
             SecureChannel c = new SecureChannel(tcp);
             c.offerClipboard = clipboard;
+            c.offerSound = sound;
             byte[] ns = c.Random(16);
             c.stream.Write(Magic, 0, 4);
             c.stream.Write(ns, 0, 16);
@@ -87,10 +93,11 @@ namespace CursorTravel
             return c;
         }
 
-        public static SecureChannel AsClient(TcpClient tcp, string pairingKey, bool clipboard = false)
+        public static SecureChannel AsClient(TcpClient tcp, string pairingKey, bool clipboard = false, bool sound = false)
         {
             SecureChannel c = new SecureChannel(tcp);
             c.offerClipboard = clipboard;
+            c.offerSound = sound;
             byte[] m = c.ReadExact(4);
             for (int i = 0; i < 4; i++)
                 if (m[i] != Magic[i]) throw new InvalidDataException("Not a CursorTravel host");
@@ -108,6 +115,7 @@ namespace CursorTravel
             byte[] h = Receive();
             if (h.Length < 1 || h[0] != Msg.Hello) throw new InvalidDataException("Bad greeting");
             PeerClipboard = offerClipboard && h.Length > 1 && (h[1] & CanClip) != 0;
+            PeerSound = offerSound && h.Length > 1 && (h[1] & CanSound) != 0;
         }
 
         void Derive(string pairingKey, byte[] ns, byte[] nc, bool host)
@@ -125,6 +133,8 @@ namespace CursorTravel
             sendMac = new HMACSHA256(host ? hm : cm);
             recvEnc = host ? ce : he;
             recvMac = new HMACSHA256(host ? cm : hm);
+            SoundEnc = k("sound-enc");
+            SoundMac = k("sound-mac");
         }
 
         /// <summary>True when more data from the other side is already waiting.</summary>
@@ -425,6 +435,11 @@ namespace CursorTravel
         public event Action Lost;
         public event Action<byte[]> ClipReceived;
 
+        /// <summary>Plays the laptop's sound on this PC; null leaves sound off.</summary>
+        public ISoundSink SoundSink;
+        SoundReceiver sound;
+        bool hearing;
+
         internal int SendBuffer { get { Link l = link; return l == null ? 0 : l.Channel.SendBuffer; } }
 
         /// <summary>
@@ -466,10 +481,24 @@ namespace CursorTravel
             listener = new TcpListener(IPAddress.Any, cfg.Port);
             listener.Start();
             discovery = Discovery.Serve(cfg.Port);
+            if (cfg.Sound && SoundSink != null)
+            {
+                try { sound = new SoundReceiver(cfg.Port + 2, SoundSink); }
+                catch (SocketException e) { status("Laptop sound is off: " + e.Message); }
+            }
             ping = new Timer(delegate
             {
                 Link l = link;
-                if (l != null) l.Queue.Post(delegate { l.Channel.Send(Msg.Make(Msg.Ping)); });
+                if (l == null) return;
+                l.Queue.Post(delegate { l.Channel.Send(Msg.Make(Msg.Ping)); });
+                // Tell the laptop its sound arrives here, so it may quiet its own speakers.
+                bool now = sound != null && l.Channel.PeerSound && sound.Hearing;
+                if (now) l.Queue.Post(delegate { l.Channel.Send(Msg.Make(Msg.Sound, delegate(BinaryWriter w) { w.Write((byte)2); })); });
+                if (now != hearing)
+                {
+                    hearing = now;
+                    status(now ? "Laptop: connected, its sound plays here" : "Laptop: connected");
+                }
             }, null, 1000, 1000);
             Thread t = new Thread(Accept);
             t.IsBackground = true;
@@ -502,7 +531,7 @@ namespace CursorTravel
             try
             {
                 SecureChannel ch;
-                try { ch = SecureChannel.AsHost(tcp, cfg.Key, cfg.Clipboard); }
+                try { ch = SecureChannel.AsHost(tcp, cfg.Key, cfg.Clipboard, sound != null); }
                 finally { Interlocked.Decrement(ref handshakes); }
                 l = new Link { Channel = ch };
                 Link mine = l;
@@ -518,7 +547,14 @@ namespace CursorTravel
                     Action replaced = Lost;
                     if (replaced != null) replaced();
                 }
+                hearing = false;
                 status("Laptop: connected");
+                if (ch.PeerSound && sound != null)
+                {
+                    sound.Accept(((IPEndPoint)tcp.Client.RemoteEndPoint).Address, new SoundPackets(ch.SoundEnc, ch.SoundMac));
+                    int port = sound.Port;
+                    Post(Msg.Make(Msg.Sound, delegate(BinaryWriter w) { w.Write((byte)1); w.Write(port); }));
+                }
                 while (true)
                 {
                     byte[] m = ch.Receive();
@@ -545,6 +581,7 @@ namespace CursorTravel
                     if (link == l)
                     {
                         link = null;
+                        if (sound != null) sound.Accept(null, null);
                         Action h = Lost;
                         if (h != null) h();
                     }
@@ -596,6 +633,7 @@ namespace CursorTravel
             if (ping != null) ping.Dispose();
             if (listener != null) listener.Stop();
             if (discovery != null) discovery.Close();
+            if (sound != null) sound.Dispose();
             Link l = link;
             link = null;
             if (l != null)
@@ -635,6 +673,14 @@ namespace CursorTravel
         }
 
         public event Action<byte[]> ClipReceived;
+
+        /// <summary>Captures this laptop's sound for the main PC; null leaves sound off.</summary>
+        public SoundSource SoundSource;
+        SoundSender sound;
+        IPAddress hostIp;
+        string connectedTo;
+        bool playingThere;
+
         /// <summary>Control went back to the main PC.</summary>
         public event Action ControlLeft;
 
@@ -700,7 +746,10 @@ namespace CursorTravel
                 IAsyncResult a = tcp.BeginConnect(host, cfg.Port, null, null);
                 if (!a.AsyncWaitHandle.WaitOne(3000)) throw new IOException("no answer from " + host);
                 tcp.EndConnect(a);
-                ch = SecureChannel.AsClient(tcp, cfg.Key, cfg.Clipboard);
+                ch = SecureChannel.AsClient(tcp, cfg.Key, cfg.Clipboard, cfg.Sound && SoundSource != null);
+                hostIp = ((IPEndPoint)tcp.Client.RemoteEndPoint).Address;
+                connectedTo = host;
+                playingThere = false;
                 current = ch;
                 if (disposed) return;
                 SecureChannel c = ch;
@@ -708,6 +757,13 @@ namespace CursorTravel
                 {
                     try { c.Send(Msg.Make(Msg.Ping)); }
                     catch (Exception) { c.Dispose(); }
+                    SoundSender s = sound;
+                    bool there = s != null && s.Playing;
+                    if (there != playingThere && current == c)
+                    {
+                        playingThere = there;
+                        status("Connected to " + connectedTo + (there ? ", sound plays on the main PC" : ""));
+                    }
                 }, null, 1000, 1000);
                 status("Connected to " + host);
                 while (!disposed) Pump(ch);
@@ -716,6 +772,7 @@ namespace CursorTravel
             {
                 current = null;
                 injector.Leave(); // never leave a key stuck after a drop
+                StopSound(); // also brings back the laptop's own speakers
                 if (ping != null) ping.Dispose();
                 if (ch != null) ch.Dispose();
                 tcp.Close();
@@ -783,7 +840,35 @@ namespace CursorTravel
                     bool ext = r.ReadBoolean();
                     injector.Key(new KeyInfo(vk, scan, ext), r.ReadBoolean());
                     break;
+                case Msg.Sound:
+                    Sound(r.ReadByte(), r);
+                    break;
             }
+        }
+
+        void Sound(byte kind, BinaryReader r)
+        {
+            SecureChannel ch = current;
+            if (ch == null || !ch.PeerSound || SoundSource == null) return;
+            if (kind == 1)
+            {
+                int port = r.ReadInt32();
+                StopSound();
+                if (port > 0 && port < 65536)
+                    sound = new SoundSender(new IPEndPoint(hostIp, port), new SoundPackets(ch.SoundEnc, ch.SoundMac), SoundSource);
+            }
+            else if (kind == 2)
+            {
+                SoundSender s = sound;
+                if (s != null) s.Heard();
+            }
+            else StopSound();
+        }
+
+        void StopSound()
+        {
+            SoundSender s = Interlocked.Exchange(ref sound, null);
+            if (s != null) s.Dispose();
         }
 
         public void Dispose()
@@ -791,6 +876,7 @@ namespace CursorTravel
             disposed = true;
             SecureChannel c = current;
             if (c != null) c.Dispose();
+            StopSound();
         }
     }
 }

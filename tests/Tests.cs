@@ -214,6 +214,171 @@ namespace CursorTravel
             catch (IOException) { }
         }
 
+        // Plays the network role of the sound card and the laptop's capture, so no device is touched.
+        class FakeSink : ISoundSink
+        {
+            public MemoryStream Got = new MemoryStream();
+            public int Rate;
+            public void Add(byte[] pcm, int offset, int bytes, int rate) { lock (Got) { Got.Write(pcm, offset, bytes); Rate = rate; } }
+            public void Clear() { }
+            public long Length { get { lock (Got) return Got.Length; } }
+        }
+
+        class FakeSource : IDisposable
+        {
+            public volatile bool Disposed, Quiet;
+            public FakeSource(Action<byte[], int, int> sound, Func<bool> silence)
+            {
+                Thread t = new Thread(delegate()
+                {
+                    byte[] pcm = new byte[1920];
+                    for (int i = 0; i < pcm.Length; i++) pcm[i] = (byte)(i * 7);
+                    while (!Disposed) { sound(pcm, pcm.Length, 44100); Quiet = silence(); Thread.Sleep(10); }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+            public void Dispose() { Disposed = true; }
+        }
+
+        /// <summary>Runs the playout buffer against a simulated sound card, 1 ms per step.</summary>
+        static SoundBuffer Simulate(double senderSpeed, int seconds, Func<int, bool> stalled, out int worstMs, out int silentMs)
+        {
+            SoundBuffer b = new SoundBuffer();
+            byte[] packet = new byte[1920], dst = new byte[48000 * 4];
+            double made = 0;
+            int pending = 0, held = 0;
+            worstMs = 0;
+            silentMs = 0;
+            for (int t = 1; t <= seconds * 1000; t++)
+            {
+                made += 48 * senderSpeed;
+                while (made >= 480) { made -= 480; held++; }
+                if (!stalled(t)) for (; held > 0; held--) b.Add(packet, 0, packet.Length, 48000, t);
+                bool sounding = pending > 0;
+                pending = Math.Max(0, pending - 48);
+                int want = 960 - pending;
+                if (want > 0) pending += b.Take(dst, want, pending, t);
+                if (t > 1000)
+                {
+                    if (pending == 0 && !stalled(t) && sounding) silentMs++;
+                    worstMs = Math.Max(worstMs, (b.QueuedFrames + pending) / 48 + held * 10);
+                }
+            }
+            return b;
+        }
+
+        static void SoundTests()
+        {
+            int worst, silent;
+            SoundBuffer b = Simulate(1.0, 30, delegate { return false; }, out worst, out silent);
+            Check(silent == 0 && worst <= 80, "steady sound plays without gaps and stays in step (" + worst + " ms)");
+            b = Simulate(1.005, 120, delegate { return false; }, out worst, out silent);
+            Check(worst <= 90, "a laptop clock running fast does not build up delay (" + worst + " ms)");
+            b = Simulate(0.995, 120, delegate { return false; }, out worst, out silent);
+            Check(silent < 40 && b.ReserveMs <= 50, "a laptop clock running slow does not cause gaps (" + silent + " ms silent, reserve " + b.ReserveMs + ")");
+            b = Simulate(1.0, 20, delegate(int t) { return t > 5000 && t < 10000; }, out worst, out silent);
+            Check(b.ReserveMs == 30, "pausing a video does not add delay (reserve " + b.ReserveMs + " ms)");
+            b = Simulate(1.0, 8, delegate(int t) { return t > 5000 && t < 5070; }, out worst, out silent);
+            Check(b.ReserveMs == 50, "a Wi-Fi hiccup makes the reserve grow once (reserve " + b.ReserveMs + " ms)");
+
+            // Muting is decided every 4 ms from whether the PC confirms and whether sound is recorded.
+            MuteGuard g = new MuteGuard();
+            bool m = false;
+            for (int t = 0; t < 400; t += 4) m = g.Update(false, true, t);
+            Check(!m, "the laptop stays loud until the PC confirms");
+            for (int t = 400; t < 3000; t += 4) m = g.Update(true, true, t);
+            Check(m && !g.Broken, "it goes quiet once confirmed, while sound keeps being recorded");
+            for (int t = 3000; t < 6000; t += 4) m = g.Update(true, false, t);
+            Check(m, "a paused video keeps it quiet");
+            m = g.Update(false, false, 6000);
+            Check(!m, "it comes back when the PC stops confirming");
+
+            g = new MuteGuard();
+            for (int t = 0; t < 3000; t += 4) m = g.Update(true, false, t);
+            Check(!m, "nothing playing yet: the speakers are left alone");
+            bool mutedNow = false;
+            for (int t = 3000; t < 6000; t += 4) mutedNow = m = g.Update(true, !mutedNow, t); // this driver records silence when muted
+            Check(!m && g.Broken, "a laptop that records silence when muted keeps its speakers on");
+
+            byte[] enc = new byte[32], mac = new byte[32];
+            new Random(3).NextBytes(enc);
+            new Random(4).NextBytes(mac);
+            SoundPackets send = new SoundPackets(enc, mac), recv = new SoundPackets(enc, mac);
+            byte[] pcm = new byte[1280];
+            new Random(5).NextBytes(pcm);
+            byte[] p1 = send.Seal(pcm, 0, pcm.Length, 48000), p2 = send.Seal(pcm, 0, 640, 44100);
+            int rate;
+            byte[] back = recv.Open(p1, p1.Length, out rate);
+            Check(back != null && rate == 48000 && Convert.ToBase64String(back) == Convert.ToBase64String(pcm), "a sound packet arrives intact");
+            Check(recv.Open(p1, p1.Length, out rate) == null, "a replayed sound packet is ignored");
+            byte[] p3 = send.Seal(pcm, 0, 16, 48000);
+            back = recv.Open(p3, p3.Length, out rate);
+            Check(back != null && recv.Open(p2, p2.Length, out rate) == null, "a late sound packet is skipped");
+            byte[] p4 = send.Seal(pcm, 0, 16, 48000);
+            p4[40] ^= 1;
+            Check(recv.Open(p4, p4.Length, out rate) == null, "a tampered sound packet is rejected");
+            byte[] other = new byte[32];
+            SoundPackets stranger = new SoundPackets(other, other);
+            byte[] p5 = stranger.Seal(pcm, 0, 16, 48000);
+            Check(recv.Open(p5, p5.Length, out rate) == null, "sound sealed with another key is rejected");
+            byte[] alive = send.Seal(new byte[0], 0, 0, 48000);
+            back = recv.Open(alive, alive.Length, out rate);
+            Check(back != null && back.Length == 0, "an empty keepalive packet is accepted");
+
+            Config host = new Config();
+            host.Key = Config.NewKey();
+            host.Port = 47850;
+            FakeSink sink = new FakeSink();
+            string pcStatus = "", lapStatus = "";
+            FakeSource source = null;
+            using (ComputerTarget t = new ComputerTarget(host, delegate(string s) { pcStatus = s; }))
+            {
+                t.SoundSink = sink;
+                t.Start();
+                Config cc = new Config();
+                cc.Key = host.Key;
+                cc.Port = host.Port;
+                cc.HostAddress = "127.0.0.1";
+                LaptopClient c = new LaptopClient(cc, new FakeInjector(), delegate(string s) { lapStatus = s; });
+                c.SoundSource = delegate(Action<byte[], int, int> sound, Func<bool> silence) { return source = new FakeSource(sound, silence); };
+                c.Start();
+                Check(WaitFor(delegate { return sink.Length > 20000; }), "the laptop's sound reaches the PC");
+                byte[] got;
+                lock (sink.Got) got = sink.Got.ToArray();
+                bool same = sink.Rate == 44100;
+                for (int i = 0; i < 1920 && same; i++) same = got[i] == (byte)(i * 7);
+                Check(same, "the sound arrives unchanged, at its own sample rate");
+                Check(WaitFor(delegate { return source.Quiet; }), "the laptop goes quiet only after the PC confirms it hears it");
+                Check(WaitFor(delegate { return pcStatus.Contains("sound plays here") && lapStatus.Contains("sound plays on the main PC"); }), "both windows say where the sound plays");
+                c.Dispose();
+                Check(WaitFor(delegate { return source.Disposed; }), "closing the laptop side stops the capture and its speakers come back");
+            }
+
+            // The laptop may not offer sound (older version, or switched off): nothing is sent.
+            host.Port = 47860;
+            sink = new FakeSink();
+            source = null;
+            using (ComputerTarget t = new ComputerTarget(host, delegate { }))
+            {
+                t.SoundSink = sink;
+                t.Start();
+                Config cc = new Config();
+                cc.Key = host.Key;
+                cc.Port = host.Port;
+                cc.HostAddress = "127.0.0.1";
+                cc.Sound = false;
+                using (LaptopClient c = new LaptopClient(cc, new FakeInjector(), delegate { }))
+                {
+                    c.SoundSource = delegate(Action<byte[], int, int> sound, Func<bool> silence) { return source = new FakeSource(sound, silence); };
+                    c.Start();
+                    Check(WaitFor(delegate { return t.Ready; }), "a laptop with sound switched off still connects");
+                    Thread.Sleep(1500);
+                    Check(source == null && sink.Length == 0, "and no sound is captured or sent");
+                }
+            }
+        }
+
         static int failures, count;
 
         static void Check(bool ok, string name)
@@ -307,6 +472,7 @@ namespace CursorTravel
             ConfigTests();
             NetworkTests();
             ClipTests();
+            SoundTests();
             AdbTests();
             Console.WriteLine(count - failures + "/" + count + " passed");
             return failures == 0 ? 0 : 1;
